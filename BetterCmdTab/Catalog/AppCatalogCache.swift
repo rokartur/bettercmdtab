@@ -421,16 +421,13 @@ final class AppCatalogCache {
     }
 
     private func updateIconSize(_ size: IconCache.Sizing) {
-        // A visible session keeps its layout snapshot. Leave its warm icons
-        // alone unless a newly connected display needs more backing pixels.
-        let current = IconCache.sizing
+        // A visible panel keeps its layout snapshot. A denser display can
+        // request larger icons for just the rows it rebinds until dismissal.
         if panelVisible {
             pendingIconSize = size
-            if size.listPoints == current.listPoints, size.edge > current.edge {
-                IconCache.resize(to: size)
-            }
             return
         }
+        let current = IconCache.sizing
         guard size != current || pendingIconSize != nil else { return }
         pendingIconSize = nil
         if size != current { IconCache.resize(to: size) }

@@ -14,16 +14,26 @@ enum IconCache {
     nonisolated private static let renderEdge = 256
     private static let maxBytesPerImage = renderEdge * renderEdge * 4
     private(set) static var sizing = Sizing.full
+    private static var displayScale: CGFloat = 2
 
     struct Sizing: Equatable {
-        static let full = Sizing(edge: renderEdge, listPoints: 0, badges: false)
+        static let full = Sizing(edge: renderEdge, badges: false)
         let edge: Int
-        let listPoints: CGFloat
         let badges: Bool
 
         /// A 128 px favicon composite needs a larger browser badge than a List row.
-        func edge(for bundleID: String?) -> Int {
-            badges && BrowserTabs.Family.from(bundleID: bundleID) != nil ? renderEdge : edge
+        func edge(for bundleID: String?, liveBadge: Bool = false) -> Int {
+            (badges || liveBadge) && BrowserTabs.Family.from(bundleID: bundleID) != nil ? renderEdge : edge
+        }
+
+        /// The row can hold an older layout snapshot or move to a denser
+        /// screen while the next settings change is waiting for dismissal.
+        func largerEdge(for listIconSize: CGFloat?, scale: CGFloat) -> Int? {
+            guard edge < renderEdge else { return nil }
+            guard let listIconSize else { return renderEdge }
+            let pixels = listIconSize * scale
+            guard pixels > CGFloat(edge) else { return nil }
+            return Int(min(ceil(pixels), CGFloat(renderEdge)))
         }
     }
 
@@ -41,18 +51,22 @@ enum IconCache {
             if let value = option.panelScalePercent { largest = max(largest, Preferences.clampPanelScalePercent(value)) }
         }
         let metrics = SwitcherMetrics.forScale(SwitcherMetrics.scale(forPercent: largest))
-        let pixels = ceil(metrics.iconSize * backingScale)
+        // Keep 1× and 2× displays interchangeable. A hot-plug reconfigures
+        // every visible row synchronously, before chunked prewarm can run.
+        guard backingScale > 0 else { return .full }
+        let pixels = ceil(metrics.iconSize * max(2, backingScale))
         guard pixels > 0, pixels < CGFloat(renderEdge) else { return .full }
-        return Sizing(edge: Int(pixels), listPoints: metrics.iconSize, badges: badges)
+        return Sizing(edge: Int(pixels), badges: badges)
     }
 
-    /// Resolve at startup and on settings or display changes. Sizing a running
-    /// app cache hit requires no screen, preference or bundle ID lookup.
+    /// Resolve at startup and on settings or display changes. Ordinary cache
+    /// hits need no screen, preference or bundle ID lookup.
     static func observeSizing(_ update: @escaping (Sizing) -> Void) -> AnyCancellable {
         let prefs = Preferences.shared
         let scale = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .map { _ in () }.prepend(())
             .map { NSScreen.screens.lazy.map(\.backingScaleFactor).max() ?? 2 }
+            .handleEvents(receiveOutput: { displayScale = max(2, $0) })
         return prefs.$switcherLayoutMode
             .combineLatest(prefs.$panelScalePercent, prefs.$windowShelf, prefs.$shortcutOverrides)
             .combineLatest(prefs.$dockPreviews, prefs.$showBrowserIconOnTabs, scale)
@@ -65,31 +79,46 @@ enum IconCache {
             .sink(receiveValue: update)
     }
 
+    /// Reuse full-size browser images across List resizes. Keep only a weak
+    /// index and check cache membership so an eviction or PID reuse wins.
+    private static let browserIcons = NSMapTable<NSNumber, NSImage>.strongToWeakObjects()
+
+    private static func withCachedBrowsers(_ use: (NSNumber, NSImage) -> Void) {
+        for case let key as NSNumber in browserIcons.keyEnumerator().allObjects {
+            guard let image = browserIcons.object(forKey: key), cache.object(forKey: key) === image else { continue }
+            use(key, image)
+        }
+    }
+
     static func resize(to size: Sizing) {
         if size.edge != sizing.edge { bundleCache.removeAllObjects() }
+        // Refilling a cleared NSCache left 96-app lookups much slower
+        // after a Grid → List change. Keep the limits on a fresh cache.
+        let next: NSCache<NSNumber, NSImage> = iconCache(limit: cache.countLimit)
+        if size.badges || size.edge == renderEdge {
+            withCachedBrowsers { next.setObject($1, forKey: $0, cost: maxBytesPerImage) }
+        }
+        cache = next
         sizing = size
-        cache.removeAllObjects()
     }
 
     /// `NSCache` rather than a hand-rolled LRU dict so the system can evict
     /// flattened icons automatically under memory pressure (and the count/cost
     /// limits bound steady-state footprint). Keyed by pid for running apps.
-    private static let cache: NSCache<NSNumber, NSImage> = {
-        let c = NSCache<NSNumber, NSImage>()
-        c.countLimit = capacity
-        c.totalCostLimit = capacity * maxBytesPerImage
-        return c
-    }()
+    private static var cache: NSCache<NSNumber, NSImage> = iconCache(limit: capacity)
+
     /// Sibling cache for launchable + recently-closed rows that have no pid.
     /// Without this every search keystroke would re-fetch the disk icon for
     /// each of the up-to-8 launcher rows + recently-closed rows: a steady
     /// stream of `NSWorkspace.icon(forFile:)` calls on the main actor.
-    private static let bundleCache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = capacity
-        c.totalCostLimit = capacity * maxBytesPerImage
-        return c
-    }()
+    private static let bundleCache: NSCache<NSString, NSImage> = iconCache(limit: capacity)
+
+    private static func iconCache<Key: AnyObject>(limit: Int) -> NSCache<Key, NSImage> {
+        let cache = NSCache<Key, NSImage>()
+        cache.countLimit = limit
+        cache.totalCostLimit = limit * maxBytesPerImage
+        return cache
+    }
 
     static func icon(for row: SwitcherRow, listIconSize: CGFloat? = nil) -> NSImage? {
         if let tab = row.browserTab,
@@ -117,28 +146,40 @@ enum IconCache {
         return appIcon(for: row, listIconSize: listIconSize)
     }
 
+    /// Share a larger raster between rows and mirrors only while their
+    /// views hold it. An old reveal must never replace a warm List entry.
+    private static let largerIcons = NSMapTable<NSObject, NSImage>.strongToWeakObjects()
+
+    private static func hit(_ cached: NSImage?, key: NSObject, largerEdge: Int?) -> NSImage? {
+        guard let largerEdge else { return cached }
+        if let cached, cached.size.width >= CGFloat(largerEdge) { return cached }
+        guard let large = largerIcons.object(forKey: key), large.size.width >= CGFloat(largerEdge) else { return nil }
+        return large
+    }
+
+    private static func largerIcon(_ source: NSImage, edge: Int, key: NSObject) -> NSImage {
+        let image = flattened(source, edge: edge) ?? source
+        largerIcons.setObject(image, forKey: key)
+        return image
+    }
+
     private static func appIcon(for row: SwitcherRow, listIconSize: CGFloat? = nil) -> NSImage? {
-        // A reveal can already hold a settings snapshot when the user changes
-        // layouts. Never stretch a List bitmap into a larger row, tile or badge.
-        let needsUpgrade = sizing.edge < renderEdge && (listIconSize ?? .infinity) > sizing.listPoints
+        let largerEdge = sizing.largerEdge(for: listIconSize, scale: displayScale)
         if let pid = row.pid {
             let key = NSNumber(value: pid)
-            if let cached = cache.object(forKey: key), !needsUpgrade || cached.size.width == CGFloat(renderEdge) {
-                return cached
-            }
+            if let icon = hit(cache.object(forKey: key), key: key, largerEdge: largerEdge) { return icon }
             guard let app = row.app else { return row.icon }
-            return cacheIcon(of: app, forKey: key, fullSize: needsUpgrade) ?? row.icon
+            return cacheIcon(of: app, forKey: key, largerEdge: largerEdge) ?? row.icon
         }
         // No pid → launchable, recently-closed or Handoff. Key by bundle ID so a
         // search session that lists the same apps on every keystroke reads
         // from memory instead of round-tripping `NSWorkspace`.
         guard let bundleID = row.bundleIdentifier, !bundleID.isEmpty else { return row.icon }
         let key = bundleID as NSString
-        if let cached = bundleCache.object(forKey: key), !needsUpgrade || cached.size.width == CGFloat(renderEdge) {
-            return cached
-        }
+        if let icon = hit(bundleCache.object(forKey: key), key: key, largerEdge: largerEdge) { return icon }
         guard let source = DockTileIcon.image(bundleIdentifier: bundleID) ?? row.icon else { return nil }
-        let flat = flattened(source, edge: needsUpgrade ? renderEdge : sizing.edge) ?? source
+        if let largerEdge { return largerIcon(source, edge: largerEdge, key: key) }
+        let flat = flattened(source, edge: sizing.edge) ?? source
         bundleCache.setObject(flat, forKey: key, cost: cost(of: flat))
         return flat
     }
@@ -151,18 +192,22 @@ enum IconCache {
     }
 
     static func evict(_ pid: pid_t) {
-        cache.removeObject(forKey: NSNumber(value: pid))
+        let key = NSNumber(value: pid)
+        cache.removeObject(forKey: key)
+        browserIcons.removeObject(forKey: key)
+        largerIcons.removeObject(forKey: key)
     }
 
     static func evict(bundleIdentifier: String) {
         bundleCache.removeObject(forKey: bundleIdentifier as NSString)
+        largerIcons.removeObject(forKey: bundleIdentifier as NSString)
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier) {
             evict(app.pid)
         }
     }
 
     @discardableResult
-    private static func cacheIcon(of app: NSRunningApplication, forKey key: NSNumber, fullSize: Bool = false) -> NSImage? {
+    private static func cacheIcon(of app: NSRunningApplication, forKey key: NSNumber, largerEdge: Int? = nil) -> NSImage? {
         let bundleID = app.bundleIdentifier
         let image: NSImage?
         if SwitcherRow.isSteamHelper(bundleID),
@@ -172,14 +217,23 @@ enum IconCache {
             image = DockTileIcon.image(bundleIdentifier: bundleID, bundleURL: app.bundleURL) ?? app.icon
         }
         guard let image else { return nil }
-        let flat = flattened(image, edge: fullSize ? renderEdge : sizing.edge(for: bundleID)) ?? image
+        // Badges take effect immediately even with a pending layout change.
+        // The views hold composites, so a weak browser image would disappear
+        // between tabs and make every badge fetch and flatten the same icon.
+        let liveBadge = largerEdge == renderEdge && !sizing.badges && Preferences.shared.showBrowserIconOnTabs
+        let edge = sizing.edge(for: bundleID, liveBadge: liveBadge)
+        if let largerEdge, largerEdge > edge { return largerIcon(image, edge: largerEdge, key: key) }
+        let flat = flattened(image, edge: edge) ?? image
         cache.setObject(flat, forKey: key, cost: cost(of: flat))
+        if edge > sizing.edge { browserIcons.setObject(flat, forKey: key) }
         return flat
     }
 
     static func clear() {
         cache.removeAllObjects()
         bundleCache.removeAllObjects()
+        largerIcons.removeAllObjects()
+        browserIcons.removeAllObjects()
         badgedCache.removeAllObjects()
     }
 
@@ -211,6 +265,11 @@ enum IconCache {
     /// up to ~8 MB of now-unreachable composites don't sit resident.
     static func clearBadges() {
         badgedCache.removeAllObjects()
+        // The user can turn badges on and back off in the same visible
+        // session, so no change of size will drop those promoted sources.
+        if !sizing.badges, sizing.edge < renderEdge {
+            withCachedBrowsers { key, _ in cache.removeObject(forKey: key) }
+        }
     }
 
     /// Composite the source browser's app icon onto the favicon's bottom-right

@@ -3,7 +3,7 @@ import Testing
 @testable import BetterCmdTab
 
 @MainActor
-@Suite("Switcher app icons")
+@Suite("Switcher app icons", .serialized)
 struct IconCacheTests {
     private func edge(_ layout: SwitcherLayoutMode = .list, percent: Int = 100, backing: CGFloat = 2,
                       shelf: WindowShelf = .off, dock: Bool = false, overrides: [String: ShortcutOverride] = [:]) -> Int {
@@ -11,9 +11,9 @@ struct IconCacheTests {
                                 dockPreviews: dock, badges: false, backingScale: backing).edge
     }
 
-    @Test func listUsesRoundedPointSizeAtTheDisplayScale() {
-        #expect(edge(backing: 1) == 27)
-        #expect(edge(backing: 1.5) == 41)
+    @Test func listStaysWarmAcrossStandardDisplaysAndScalesUpForDenserOnes() {
+        #expect(edge(backing: 1) == 54)
+        #expect(edge(backing: 1.5) == 54)
         #expect(edge() == 54)
         #expect(edge(percent: 35) == 18)
         #expect(edge(percent: 150) == 82)
@@ -62,9 +62,11 @@ struct IconCacheTests {
     }
 
     @Test func badgesOnlyNeedTheLargerSourceForSupportedBrowsers() {
-        let list = IconCache.Sizing(edge: edge(), listPoints: 27, badges: false)
-        let badged = IconCache.Sizing(edge: edge(), listPoints: 27, badges: true)
+        let list = IconCache.Sizing(edge: edge(), badges: false)
+        let badged = IconCache.Sizing(edge: edge(), badges: true)
         #expect(list.edge(for: "com.apple.Safari") == 54)
+        #expect(list.edge(for: "com.apple.Safari", liveBadge: true) == 256)
+        #expect(list.edge(for: "com.apple.iCal", liveBadge: true) == 54)
         #expect(badged.edge(for: "com.apple.Safari") == 256)
         #expect(badged.edge(for: "com.google.Chrome") == 256)
         #expect(badged.edge(for: "com.apple.iCal") == 54)
@@ -77,8 +79,8 @@ struct IconCacheTests {
         let row = SwitcherRow(launchable: InstalledApp(
             name: "Test", bundleID: "test.invalid.list-icons", url: Bundle.main.bundleURL
         ))
-        for (points, pixels) in [(27, 54), (0, 256), (41, 82), (27, 27)] {
-            IconCache.resize(to: IconCache.Sizing(edge: pixels, listPoints: CGFloat(points), badges: false))
+        for (points, pixels) in [(27, 54), (0, 256), (41, 82), (27, 54)] {
+            IconCache.resize(to: IconCache.Sizing(edge: pixels, badges: false))
             let image = try #require(IconCache.icon(for: row, listIconSize: CGFloat(points)))
             #expect(image.representations.first?.pixelsWide == pixels)
             #expect(image.representations.first?.pixelsHigh == pixels)
@@ -86,20 +88,85 @@ struct IconCacheTests {
         }
     }
 
-    @Test func anOlderRevealCanStillRequestALargerIcon() throws {
+    @Test func aVisibleListCanMoveToADenserDisplayBeforePendingSettingsApply() {
+        let list = IconCache.Sizing(edge: 54, badges: false)
+        #expect(list.largerEdge(for: 27, scale: 2) == nil)
+        #expect(list.largerEdge(for: 27, scale: 3) == 81)
+        #expect(list.largerEdge(for: 18, scale: 3) == nil)
+        #expect(list.largerEdge(for: 41, scale: 8) == 256)
+        #expect(list.largerEdge(for: nil, scale: 2) == 256)
+        #expect(IconCache.Sizing.full.largerEdge(for: 27, scale: 3) == nil)
+    }
+
+    @Test func olderRevealsLeaveWarmRunningAndLaunchableIconsIntact() throws {
         let original = IconCache.sizing
-        defer { IconCache.resize(to: original) }
-        IconCache.resize(to: .init(edge: 54, listPoints: 27, badges: false))
-        let requests: [CGFloat?] = [nil, 41]
-        for (index, points) in requests.enumerated() {
-            let row = SwitcherRow(launchable: InstalledApp(
-                name: "Test", bundleID: "test.invalid.list-icons.\(index)", url: Bundle.main.bundleURL
-            ))
-            let small = try #require(IconCache.icon(for: row, listIconSize: 27))
-            let large = try #require(IconCache.icon(for: row, listIconSize: points))
-            #expect(small.representations.first?.pixelsWide == 54)
-            #expect(large.representations.first?.pixelsWide == 256)
-            #expect(IconCache.icon(for: row) === large)
+        defer {
+            IconCache.clear()
+            IconCache.resize(to: original)
         }
+        let app = NSRunningApplication.current
+        let running = SwitcherRow(app: app, window: nil, windowTitle: "", isMinimized: false)
+        let launchable = SwitcherRow(launchable: InstalledApp(
+            name: "Test", bundleID: "test.invalid.list-icons.older", url: Bundle.main.bundleURL
+        ))
+        IconCache.resize(to: .init(edge: 54, badges: false))
+        IconCache.prewarm(pids: [app.pid])
+        for row in [running, launchable] {
+            let small = try #require(IconCache.icon(for: row, listIconSize: 27))
+            #expect(small.representations.first?.pixelsWide == 54)
+            weak var temporary: NSImage?
+            try autoreleasepool {
+                let large = try #require(IconCache.icon(for: row, listIconSize: 41))
+                #expect(large.representations.first?.pixelsWide == 82)
+                #expect(IconCache.icon(for: row, listIconSize: 41) === large)
+                let grid = try #require(IconCache.icon(for: row))
+                temporary = grid
+                #expect(grid.representations.first?.pixelsWide == 256)
+                #expect(IconCache.icon(for: row) === grid)
+                #expect(IconCache.icon(for: row, listIconSize: 27) === small)
+            }
+            #expect(temporary == nil)
+            IconCache.prewarm(pids: [app.pid])
+            #expect(IconCache.icon(for: row, listIconSize: 27) === small)
+        }
+    }
+
+    @Test func evictionAlsoDropsLargerIconsStillHeldByAView() throws {
+        let original = IconCache.sizing
+        defer {
+            IconCache.clear()
+            IconCache.resize(to: original)
+        }
+        let app = NSRunningApplication.current
+        let row = SwitcherRow(app: app, window: nil, windowTitle: "", isMinimized: false)
+        IconCache.resize(to: .init(edge: 54, badges: false))
+        let temporary = try #require(IconCache.icon(for: row))
+        let list = try #require(IconCache.icon(for: row, listIconSize: 27))
+        #expect(list.representations.first?.pixelsWide == 54)
+        IconCache.evict(app.pid)
+        #expect(IconCache.icon(for: row) !== temporary)
+        #expect(IconCache.icon(for: row, listIconSize: 27) !== list)
+    }
+
+    @Test func interruptedPrewarmCannotOverwriteAReboundRow() async throws {
+        let original = IconCache.sizing
+        defer {
+            IconCache.clear()
+            IconCache.resize(to: original)
+        }
+        let app = NSRunningApplication.current
+        let row = SwitcherRow(app: app, window: nil, windowTitle: "", isMinimized: false)
+        IconCache.resize(to: .init(edge: 54, badges: true))
+        // Repeating the test host spans two warmup chunks without touching other apps.
+        IconCache.prewarm(pids: Array(repeating: app.pid, count: 4))
+        let old = try #require(IconCache.icon(for: row, listIconSize: 27))
+        IconCache.resize(to: .init(edge: 82, badges: true))
+        let resized = try #require(IconCache.icon(for: row, listIconSize: 41))
+        #expect(old.representations.first?.pixelsWide == 54)
+        #expect(resized.representations.first?.pixelsWide == 82)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            RunLoop.main.perform(inModes: [.common]) { continuation.resume() }
+        }
+        #expect(IconCache.icon(for: row, listIconSize: 41) === resized)
     }
 }
