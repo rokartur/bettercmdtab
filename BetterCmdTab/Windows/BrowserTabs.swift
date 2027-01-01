@@ -698,7 +698,7 @@ enum BrowserTabs {
                 let parts = block.split(separator: 0x1E, maxSplits: 4, omittingEmptySubsequences: false)
                 guard parts.count >= 3, let oneBased = Int(decodeField(parts[1])) else { return nil }
                 let tabs = parseTabs(parts[2])
-                let activeIndex = tabs.isEmpty ? 0 : min(max(0, oneBased - 1), tabs.count - 1)
+                let activeIndex = tabs.isEmpty ? 0 : min(max(1, oneBased), tabs.count) - 1
                 var bounds: CGRect?
                 if parts.count >= 4 {
                     let n = decodeField(parts[3]).split(separator: " ").compactMap { Double($0) }

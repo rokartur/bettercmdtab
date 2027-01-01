@@ -67,10 +67,10 @@ struct BrowserTabsParserTests {
         #expect(BrowserTabs.parseAllWindowTabs(raw).isEmpty)
     }
 
-    @Test("clamps an invalid active index without title matching")
-    func clampsActiveIndex() {
-        let windows = BrowserTabs.parseAllWindowTabs("Window\u{1E}99\u{1E}A\u{1C}u\u{1F}B\u{1C}v")
-        #expect(windows.first?.activeIndex == 1)
+    @Test("clamps the active index before converting to zero-based", arguments: [Int.min, 0, 1, 2, 99, Int.max])
+    func clampsActiveIndex(_ oneBased: Int) {
+        let windows = BrowserTabs.parseAllWindowTabs("Window\u{1E}\(oneBased)\u{1E}A\u{1C}u\u{1F}B\u{1C}v")
+        #expect(windows.first?.activeIndex == (oneBased <= 1 ? 0 : 1))
     }
 
     @Test("parses the optional bounds field and tolerates a missing or malformed one")
