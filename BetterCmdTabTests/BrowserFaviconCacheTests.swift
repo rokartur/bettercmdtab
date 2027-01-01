@@ -1,0 +1,142 @@
+import AppKit
+import CryptoKit
+import SQLite3
+import Testing
+@testable import BetterCmdTab
+
+@Suite("Browser favicon reads")
+struct BrowserFaviconCacheTests {
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+    @Test("Chromium shares the largest selected bitmap across pages, keeping different icons distinct")
+    func chromiumSharedBitmaps() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pages = (0..<64).map { "https://example.test/\($0)" }
+        let rows = pages.enumerated().map { "('\($1)', \($0 % 2 + 1))" }.joined(separator: ",")
+        try database(root.appendingPathComponent("Favicons"), sql: chromiumSchema + """
+            INSERT INTO icon_mapping VALUES \(rows);
+            INSERT INTO favicon_bitmaps VALUES
+                (1, 1, 16, \(try blob(16))), (2, 1, 32, \(try blob(32))), (3, 2, 16, \(try blob(16)));
+            """)
+
+        let result = BrowserFaviconCache.loadChromiumResult(urls: pages, dataDirectory: root)
+        #expect(result.complete)
+        #expect(result.images.count == pages.count)
+        #expect(Set(result.images.values.map { ObjectIdentifier($0.image) }).count == 2)
+        for (index, page) in pages.enumerated() {
+            let icon = try #require(result.images[page])
+            let edge = index.isMultiple(of: 2) ? 32 : 16
+            #expect(icon.image.size.width == CGFloat(edge))
+            #expect(icon.cost >= edge * edge * 4)
+        }
+    }
+
+    @Test("Chromium IDs are local to a profile and an invalid largest image allows fallback")
+    func chromiumProfilePriority() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = "https://example.test/first"
+        let fallback = "https://example.test/fallback"
+        try database(root.appendingPathComponent("Profile 1/Favicons"), sql: chromiumSchema + """
+            INSERT INTO icon_mapping VALUES ('\(first)', 1), ('\(fallback)', 2);
+            INSERT INTO favicon_bitmaps VALUES
+                (1, 1, 32, \(try blob(32))), (2, 2, 16, \(try blob(16))), (3, 2, 64, X'00');
+            """)
+        try database(root.appendingPathComponent("Default/Favicons"), sql: chromiumSchema + """
+            INSERT INTO icon_mapping VALUES ('\(first)', 1), ('\(fallback)', 1);
+            INSERT INTO favicon_bitmaps VALUES (1, 1, 24, \(try blob(24)));
+            """)
+        let state = #"{"profile":{"last_used":"Profile 1","last_active_profiles":["Default"]}}"#
+        try Data(state.utf8).write(to: root.appendingPathComponent("Local State"))
+
+        let result = BrowserFaviconCache.loadChromiumResult(urls: [first, fallback], dataDirectory: root)
+        #expect(result.complete)
+        #expect(result.images[first]?.image.size.width == 32)
+        #expect(result.images[fallback]?.image.size.width == 24)
+    }
+
+    @Test("Safari shares UUIDs after slash fallback, prefers exact matches and rereads files next batch")
+    func safariSharedFiles() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = root.appendingPathComponent("favicons.db")
+        let page = "https://example.test/page"
+        let other = "https://example.test/other"
+        try database(db, sql: """
+            CREATE TABLE page_url (url TEXT PRIMARY KEY, uuid TEXT);
+            INSERT INTO page_url VALUES ('\(page)', 'one'), ('\(other)', 'one'), ('\(other)/', 'two');
+            """)
+        func icon(_ uuid: String) -> URL {
+            let name = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
+            return root.appendingPathComponent(name)
+        }
+        try png(16).write(to: icon("one"))
+        try png(32).write(to: icon("two"))
+        let pages = [page, page + "/", other, other + "/"]
+        let result = BrowserFaviconCache.loadSafariResult(urls: pages, databaseURL: db, iconsURL: root)
+        #expect(result.complete)
+        #expect(result.images.count == pages.count)
+        let shared = try #require(result.images[page])
+        #expect(shared.image.size.width == 16)
+        #expect(result.images[page + "/"]?.image === shared.image)
+        #expect(result.images[other]?.image === shared.image)
+        #expect(result.images[other]?.cost == shared.cost)
+        #expect(result.images[other + "/"]?.image.size.width == 32)
+
+        try Data([0]).write(to: icon("one"))
+        let next = BrowserFaviconCache.loadSafariResult(urls: pages, databaseURL: db, iconsURL: root)
+        #expect(next.complete)
+        #expect(next.images.count == 1)
+        #expect(next.images[other + "/"]?.image.size.width == 32)
+    }
+
+    @Test("A database locked during a write does not leave a cached miss")
+    func lockedDatabase() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundleID = "com.google.chrome"
+        let page = "https://example.test/\(root.lastPathComponent)"
+        let request = BrowserFaviconCache.Request(bundleID: bundleID, url: page)
+        let key = BrowserFaviconCache.key(bundleID: bundleID, url: page)
+        let directory = try #require(BrowserFaviconCache.chromiumDirectory(bundleID: bundleID, home: root))
+        let db = directory.appendingPathComponent("Default/Favicons")
+        try database(db, sql: chromiumSchema + """
+            INSERT INTO icon_mapping VALUES ('\(page)', 1);
+            INSERT INTO favicon_bitmaps VALUES (1, 1, 16, \(try blob(16)));
+            BEGIN EXCLUSIVE;
+            DELETE FROM favicon_bitmaps;
+            """) {
+            BrowserFaviconCache.load([request], home: root)
+            #expect(BrowserFaviconCache.image(forKey: key) == nil)
+        }
+        BrowserFaviconCache.load([request], home: root)
+        #expect(BrowserFaviconCache.image(forKey: key)?.size.width == 16)
+    }
+
+    private let chromiumSchema = """
+        CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER);
+        CREATE TABLE favicons (id INTEGER PRIMARY KEY);
+        CREATE TABLE favicon_bitmaps (id INTEGER PRIMARY KEY, icon_id INTEGER, width INTEGER, image_data BLOB);
+        INSERT INTO favicons VALUES (1), (2);
+        """
+
+    private func database(_ url: URL, sql: String, whileOpen: () -> Void = {}) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_open(url.path, &db) == SQLITE_OK)
+        try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        whileOpen()
+    }
+
+    private func blob(_ size: Int) throws -> String {
+        "X'" + (try png(size)).map { String(format: "%02X", $0) }.joined() + "'"
+    }
+
+    private func png(_ size: Int) throws -> Data {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        rep.bitmapData?.initialize(repeating: 255, count: rep.bytesPerRow * size)
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+}
