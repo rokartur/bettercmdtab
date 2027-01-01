@@ -54,12 +54,15 @@ struct BrowserTabsFramingTests {
 
     @Test("thousands of tabs keep their original order and URL pairing")
     func largeWindow() throws {
-        let titles = (1...4096).map { "T\($0)" }
+        let indices = 1...4096
+        let titles = indices.map { "T\($0)" }
+        let urls = indices.reversed().map { "u:\($0)" }
         let result = try run("""
         set tabTitles to paragraphs of "\(titles.joined(separator: "\n"))"
-        return my framedTabs(tabTitles, reverse of tabTitles)
+        set tabURLs to paragraphs of "\(urls.joined(separator: "\n"))"
+        return my framedTabs(tabTitles, tabURLs)
         """)
-        let expected = zip(titles, titles.reversed()).map { "\($0)\u{1C}\($1)" }.joined(separator: "\u{1F}")
-        #expect(result == expected)
+        let expected = zip(titles, urls).map { "\($0)\u{1C}\($1)" }.joined(separator: "\u{1F}")
+        #expect(result.utf8.elementsEqual(expected.utf8))
     }
 }
