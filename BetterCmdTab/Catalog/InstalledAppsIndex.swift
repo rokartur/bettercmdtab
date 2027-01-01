@@ -78,14 +78,12 @@ final class InstalledAppsIndex {
     /// Fuzzy-matched installed apps not already running, in scan order, capped
     /// at `limit`. Empty query returns nothing (launcher only augments an
     /// active search).
-    func matches(query: String, excludingRunning runningBundleIDs: Set<String>, limit: Int) -> [InstalledApp] {
-        guard !query.isEmpty else { return [] }
-        let foldedQuery = FuzzyMatch.fold(query)
+    func matches(query: FuzzyMatch.PreparedQuery, excludingRunning runningBundleIDs: Set<String>, limit: Int) -> [InstalledApp] {
+        guard query.hasInput else { return [] }
         var result: [InstalledApp] = []
         // `scan()` already deduplicates by bundle ID, so this loop doesn't have to.
         for app in apps {
-            if runningBundleIDs.contains(app.bundleID) { continue }
-            if FuzzyMatch.matchesFolded(foldedQuery: foldedQuery, foldedAppName: app.foldedName, foldedWindowTitle: "") {
+            if query.matches(folded: app.foldedName), !runningBundleIDs.contains(app.bundleID) {
                 result.append(app)
                 if result.count >= limit { break }
             }

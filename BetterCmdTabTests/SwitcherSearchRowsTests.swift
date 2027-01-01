@@ -54,6 +54,19 @@ struct SwitcherSearchRowsTests {
         #expect(fitted == [0, 1, 2])
     }
 
+    @Test func handoffSearchMatchesAppOrDeviceAndFollowsClosedRows() {
+        func tail(_ query: String, closed: [SwitcherRow] = []) -> [SwitcherRow.Identity] {
+            SwitcherController.searchTail(
+                closed: closed, handoff: handoffRow,
+                preparedQuery: FuzzyMatch.prepareQuery(FuzzyMatch.fold(query)), rankBest: false
+            ).map(\.identity)
+        }
+
+        #expect(tail("s fri") == [handoff])
+        #expect(tail("i phn", closed: [closedRow("iPhone backups")]) == [closed("iPhone backups"), handoff])
+        #expect(tail("sphn").isEmpty)
+    }
+
     @Test func noHandoffLeavesRowsAndIndex() {
         let placed = SwitcherController.placingHandoff(nil, in: [closedRow("a"), closedRow("b")], index: 1, placement: .first)
         #expect(placed.rows.map(\.identity) == [closed("a"), closed("b")])
