@@ -169,25 +169,19 @@ enum RowLabels {
 
     private static func disambiguateDuplicates(_ labels: inout [String], reserved: Set<Character>) {
         var groups: [String: [Int]] = [:]
-        for (i, l) in labels.enumerated() where !l.isEmpty {
-            groups[l, default: []].append(i)
+        for (i, label) in labels.enumerated() where !label.isEmpty {
+            groups[label, default: []].append(i)
         }
         for (base, indices) in groups where indices.count > 1 {
-            let groupSet = Set(indices)
-            var used = Set<String>()
-            for (j, l) in labels.enumerated() {
-                if groupSet.contains(j) { continue }
-                if !l.isEmpty { used.insert(l) }
-            }
-            for idx in indices {
-                for suffix in suffixAlphabet where !reserved.contains(suffix) {
-                    let candidate = base + String(suffix)
-                    if !used.contains(candidate) {
-                        labels[idx] = candidate
-                        used.insert(candidate)
-                        break
-                    }
-                }
+            var next = 0
+            for suffix in suffixAlphabet where !reserved.contains(suffix) {
+                let candidate = base + String(suffix)
+                // Different bases can't produce the same hint by appending one letter.
+                // An original hint stays taken until its last row gets a suffix.
+                if let last = groups[candidate]?.last, labels[last] == candidate { continue }
+                labels[indices[next]] = candidate
+                next += 1
+                if next == indices.count { break }
             }
         }
     }
