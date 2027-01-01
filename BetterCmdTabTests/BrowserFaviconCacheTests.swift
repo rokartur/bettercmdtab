@@ -31,6 +31,36 @@ struct BrowserFaviconCacheTests {
         }
     }
 
+    @Test("Chromium shares identical bytes even when bitmap row IDs are reused or change")
+    func chromiumReusedBitmapIDs() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pages = (0..<5).map { "https://example.test/\($0)" }
+        let rows = pages.enumerated().map { "('\($1)', \($0 + 1))" }.joined(separator: ",")
+        let same = try blob(16)
+        // Shadow SQLite's rowid to simulate the same ID returning different
+        // bytes between queries, without relying on concurrent writer timing.
+        try database(root.appendingPathComponent("Favicons"), sql: """
+            CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER);
+            CREATE TABLE favicons (id INTEGER PRIMARY KEY);
+            CREATE TABLE favicon_bitmaps (rowid INTEGER, icon_id INTEGER, width INTEGER, image_data BLOB);
+            INSERT INTO favicons VALUES (1), (2), (3), (4), (5);
+            INSERT INTO icon_mapping VALUES \(rows);
+            INSERT INTO favicon_bitmaps VALUES
+                (1, 1, 16, \(same)), (1, 2, 16, \(try blob(16, fill: 128))), (2, 3, 16, \(same)),
+                (1, 4, 16, X'00'), (3, 5, 16, X'00');
+            """)
+
+        let result = BrowserFaviconCache.loadChromiumResult(urls: pages, dataDirectory: root)
+        #expect(result.complete)
+        #expect(result.images.count == 3)
+        let first = try #require(result.images[pages[0]])
+        let changed = try #require(result.images[pages[1]])
+        #expect(first.image !== changed.image)
+        #expect(result.images[pages[2]]?.image === first.image)
+        #expect(result.images[pages[3]] == nil)
+        #expect(result.images[pages[4]] == nil)
+    }
+
     @Test("Chromium IDs are local to a profile and an invalid largest image allows fallback")
     func chromiumProfilePriority() throws {
         defer { try? FileManager.default.removeItem(at: root) }
@@ -126,17 +156,17 @@ struct BrowserFaviconCacheTests {
         whileOpen()
     }
 
-    private func blob(_ size: Int) throws -> String {
-        "X'" + (try png(size)).map { String(format: "%02X", $0) }.joined() + "'"
+    private func blob(_ size: Int, fill: UInt8 = 255) throws -> String {
+        "X'" + (try png(size, fill: fill)).map { String(format: "%02X", $0) }.joined() + "'"
     }
 
-    private func png(_ size: Int) throws -> Data {
+    private func png(_ size: Int, fill: UInt8 = 255) throws -> Data {
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8,
             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0
         ))
-        rep.bitmapData?.initialize(repeating: 255, count: rep.bytesPerRow * size)
+        rep.bitmapData?.initialize(repeating: fill, count: rep.bytesPerRow * size)
         return try #require(rep.representation(using: .png, properties: [:]))
     }
 }

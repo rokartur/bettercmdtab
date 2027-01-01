@@ -200,7 +200,7 @@ enum BrowserFaviconCache {
     private static func loadChromiumDatabase(urls: [String], databaseURL: URL) -> LoadResult {
         return withDatabase(at: databaseURL) { db in
             let sql = """
-            SELECT fb.rowid, fb.image_data
+            SELECT fb.image_data
             FROM icon_mapping im
             JOIN favicons f ON f.id = im.icon_id
             JOIN favicon_bitmaps fb ON fb.icon_id = f.id
@@ -213,7 +213,9 @@ enum BrowserFaviconCache {
                   let statement else { return LoadResult(images: [:], complete: false) }
             defer { sqlite3_finalize(statement) }
             var result: [String: DecodedIcon] = [:]
-            var batch = IconBatch<Int64>()
+            // SQLite may reuse a bitmap row ID after a browser write between
+            // page queries. Share a decode only when the selected bytes match.
+            var batch = IconBatch<Data>()
             var complete = true
             for url in urls {
                 sqlite3_reset(statement)
@@ -224,11 +226,9 @@ enum BrowserFaviconCache {
                     if status != SQLITE_DONE { complete = false }
                     continue
                 }
-                let bitmapID = sqlite3_column_int64(statement, 0)
-                result[url] = batch.icon(for: bitmapID) {
-                    guard let bytes = sqlite3_column_blob(statement, 1) else { return nil }
-                    return decode(Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 1))))
-                }
+                guard let bytes = sqlite3_column_blob(statement, 0) else { continue }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+                result[url] = batch.icon(for: data) { decode(data) }
             }
             return LoadResult(images: result, complete: complete)
         } ?? LoadResult(images: [:], complete: false)
