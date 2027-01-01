@@ -167,17 +167,27 @@ enum BrowserTabs {
 
     /// Frames one window's tabs as `title FS url`, US-separated. Called outside the `tell`, because
     /// inside it every `count`/`item` is an Apple Event (41 Safari tabs: 0.95 s against 0.28 s).
-    private static let framedTabsHandler = """
+    /// Keep the lists on a local script so AppleScript indexes and appends by reference,
+    /// then join once instead of copying the growing output for each tab.
+    static let framedTabsHandler = """
     on framedTabs(tabTitles, tabURLs)
         set tc to count of tabTitles
         set hasURLs to (count of tabURLs) is tc
-        set out to ""
+        set fieldSeparator to character id 28
+        script tabData
+            property titles : tabTitles
+            property urls : tabURLs
+            property rows : {}
+        end script
+        set tabURL to ""
         repeat with j from 1 to tc
-            set tabURL to ""
-            if hasURLs then set tabURL to (item j of tabURLs) as text
-            set out to out & ((item j of tabTitles) as text) & (ASCII character 28) & tabURL
-            if j < tc then set out to out & (ASCII character 31)
+            if hasURLs then set tabURL to (item j of tabData's urls) as text
+            set end of tabData's rows to ((item j of tabData's titles) as text) & fieldSeparator & tabURL
         end repeat
+        set oldDelimiters to AppleScript's text item delimiters
+        set AppleScript's text item delimiters to character id 31
+        set out to tabData's rows as text
+        set AppleScript's text item delimiters to oldDelimiters
         return out
     end framedTabs
     """
