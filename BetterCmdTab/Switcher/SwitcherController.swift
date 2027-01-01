@@ -4142,6 +4142,53 @@ final class SwitcherController: SwitcherViewDelegate {
 
     private var visibleTitleRefreshScheduled = false
 
+    struct VisibleTitleRefresh {
+        let generation: UInt64
+
+        func windows(
+            in rows: @autoclosure () -> [SwitcherRow], phase: Phase, currentGeneration: UInt64,
+            scheduleBrowserTabExpansion: (Bool) -> Void
+        ) -> [AXUIElement] {
+            guard phase == .visible, generation == currentGeneration else { return [] }
+            // A title change also signals a tab switch, open or close. Force the
+            // rate-limited browser scan even if there's no AX work to dispatch.
+            scheduleBrowserTabExpansion(true)
+            return rows().compactMap(\.window)
+        }
+
+        /// A browser scan can collapse inline tabs back to a window while AX is
+        /// in flight. Read its title once, even if every row is currently a tab.
+        static func titles(for windows: [AXUIElement], read: (AXUIElement) -> String?) -> [AXRef: String] {
+            var seen = Set<AXRef>()
+            var titles: [AXRef: String] = [:]
+            for window in windows {
+                let key = AXRef(element: window)
+                // Mark attempts before reading so a timeout costs only one try.
+                guard windows.count == 1 || seen.insert(key).inserted else { continue }
+                if let title = read(window) { titles[key] = title }
+            }
+            return titles
+        }
+
+        func patchedRows(
+            _ rows: [SwitcherRow], titles: [AXRef: String], phase: Phase, currentGeneration: UInt64
+        ) -> [SwitcherRow]? {
+            guard phase == .visible, generation == currentGeneration else { return nil }
+            var changed = false
+            let patched = rows.map { row -> SwitcherRow in
+                // The parent's AX title describes only the active tab. Rows still
+                // expanded get their individual titles from the browser scan.
+                guard row.browserTab == nil,
+                      let w = row.window,
+                      let t = titles[AXRef(element: w)],
+                      t != row.windowTitle else { return row }
+                changed = true
+                return row.withWindowTitle(t)
+            }
+            return changed ? patched : nil
+        }
+    }
+
     /// Coalesce title-change notifications that arrive while the panel is open
     /// into a single refresh after a short settle, so a burst (a page loading,
     /// a terminal scrolling) costs one pass rather than dozens.
@@ -4153,47 +4200,27 @@ final class SwitcherController: SwitcherViewDelegate {
     private func scheduleVisibleTitleRefresh() {
         guard phase == .visible, !visibleTitleRefreshScheduled else { return }
         visibleTitleRefreshScheduled = true
-        let gen = revealGeneration
+        let refresh = VisibleTitleRefresh(generation: revealGeneration)
         DispatchQueue.main.asyncAfter(deadline: .now() + titleRefreshDebounce) { [weak self] in
             guard let self else { return }
             self.visibleTitleRefreshScheduled = false
-            guard self.phase == .visible, gen == self.revealGeneration else { return }
-            // A browser window's title changes when its tabs are opened/closed/
-            // switched, so reuse this title-change signal to re-scan its tabs
-            // immediately — the event-driven path that keeps the inline tab rows
-            // in near-instant sync with the browser without any idle polling.
-            // Self-filters to browser windows and is rate-limited, so calling it
-            // on every visible title change is cheap.
-            self.scheduleBrowserTabExpansion(force: true)
-            let windows = self.baseRows.compactMap(\.window)
+            let windows = refresh.windows(
+                in: self.baseRows, phase: self.phase, currentGeneration: self.revealGeneration,
+                scheduleBrowserTabExpansion: self.scheduleBrowserTabExpansion(force:)
+            )
             guard !windows.isEmpty else { return }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                var titles: [AXRef: String] = [:]
-                for w in windows {
+                let titles = VisibleTitleRefresh.titles(for: windows) { w in
                     AXUIElementSetMessagingTimeout(w, 0.05)
                     var v: AnyObject?
-                    if AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &v) == .success,
-                       let t = v as? String {
-                        titles[AXRef(element: w)] = t.isEmpty ? WindowEnumerator.contentTitle(of: w, timeout: 0.05) : t
-                    }
+                    guard AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &v) == .success,
+                          let t = v as? String else { return nil }
+                    return t.isEmpty ? WindowEnumerator.contentTitle(of: w, timeout: 0.05) : t
                 }
                 DispatchQueue.main.async {
-                    guard let self, gen == self.revealGeneration, self.phase == .visible else { return }
-                    var changed = false
-                    let patched = self.baseRows.map { row -> SwitcherRow in
-                        // Skip inline browser-tab rows: they all share the parent
-                        // browser window, whose AX title is just the *active* tab —
-                        // patching here would stamp that one title (e.g. "New Tab")
-                        // onto every tab row. Their per-tab titles come from the
-                        // AppleScript scan (`browserTabsCache`) instead.
-                        guard row.browserTab == nil,
-                              let w = row.window,
-                              let t = titles[AXRef(element: w)],
-                              t != row.windowTitle else { return row }
-                        changed = true
-                        return row.withWindowTitle(t)
-                    }
-                    guard changed else { return }
+                    guard let self, let patched = refresh.patchedRows(
+                        self.baseRows, titles: titles, phase: self.phase, currentGeneration: self.revealGeneration
+                    ) else { return }
                     self.baseRows = patched
                     self.refreshDisplay()
                 }
