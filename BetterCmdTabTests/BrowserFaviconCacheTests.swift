@@ -84,7 +84,7 @@ struct BrowserFaviconCacheTests {
         #expect(result.images[fallback]?.image.size.width == 24)
     }
 
-    @Test("Safari shares UUIDs after slash fallback, prefers exact matches and rereads files next batch")
+    @Test("Safari shares equal bytes after slash fallback, prefers exact matches and rereads files next batch")
     func safariSharedFiles() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let db = root.appendingPathComponent("favicons.db")
@@ -94,10 +94,7 @@ struct BrowserFaviconCacheTests {
             CREATE TABLE page_url (url TEXT PRIMARY KEY, uuid TEXT);
             INSERT INTO page_url VALUES ('\(page)', 'one'), ('\(other)', 'one'), ('\(other)/', 'two');
             """)
-        func icon(_ uuid: String) -> URL {
-            let name = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
-            return root.appendingPathComponent(name)
-        }
+        func icon(_ uuid: String) -> URL { safariIcon(uuid, in: root) }
         try png(16).write(to: icon("one"))
         try png(32).write(to: icon("two"))
         let pages = [page, page + "/", other, other + "/"]
@@ -116,6 +113,81 @@ struct BrowserFaviconCacheTests {
         #expect(next.complete)
         #expect(next.images.count == 1)
         #expect(next.images[other + "/"]?.image.size.width == 32)
+    }
+
+    @Test("Missing and malformed Safari files recover without retrying unrelated page misses")
+    func safariFileRecovery() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundleID = "com.apple.safari"
+        let directory = root.appendingPathComponent("Library/Safari/Favicon Cache")
+        let icons = directory.appendingPathComponent("favicons")
+        let db = directory.appendingPathComponent("favicons.db")
+        let urls = (0..<3).map { "https://example.test/\(root.lastPathComponent)/\($0)" }
+        try database(db, sql: """
+            CREATE TABLE page_url (url TEXT PRIMARY KEY, uuid TEXT);
+            INSERT INTO page_url VALUES ('\(urls[0])', 'one'), ('\(urls[1])', 'two');
+            """)
+        try FileManager.default.createDirectory(at: icons, withIntermediateDirectories: true)
+        try Data([0]).write(to: safariIcon("two", in: icons))
+        let first = BrowserFaviconCache.loadSafariResult(urls: urls, databaseURL: db, iconsURL: icons)
+        #expect(first.complete)
+        #expect(first.retryableURLs == Set(urls.prefix(2)))
+
+        let requests = urls.map { BrowserFaviconCache.Request(bundleID: bundleID, url: $0) }
+        func image(_ index: Int) -> NSImage? {
+            BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: bundleID, url: urls[index]))
+        }
+        BrowserFaviconCache.load(requests, home: root)
+        #expect(image(0) == nil)
+        #expect(image(1) == nil)
+        try png(16).write(to: safariIcon("one", in: icons))
+        try png(32).write(to: safariIcon("two", in: icons))
+        BrowserFaviconCache.load(requests, home: root)
+        #expect(image(0)?.size.width == 16)
+        #expect(image(1)?.size.width == 32)
+        #expect(image(2) == nil)
+    }
+
+    @Test("Safari reopens the same icon file within a batch")
+    func safariFileReplacement() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("icon")
+        var batch = BrowserFaviconCache.IconBatch()
+        #expect(batch.icon(at: file) == nil)
+        let original = try png(16)
+        try original.write(to: file)
+        let loaded = batch.icon(at: file)
+        let first = try #require(loaded)
+        #expect(first.image.size.width == 16)
+        try png(32).write(to: file, options: .atomic)
+        #expect(batch.icon(at: file)?.image.size.width == 32)
+        try Data([0]).write(to: file)
+        #expect(batch.icon(at: file) == nil)
+        try original.write(to: file)
+        #expect(batch.icon(at: file)?.image === first.image)
+    }
+
+    @Test("Oversized and overflow inputs skip storage while earlier exact matches still hit")
+    func decodeBatchLimits() {
+        func attempts(_ payloads: [Data]) -> Int {
+            var batch = BrowserFaviconCache.IconBatch()
+            var count = 0
+            for data in payloads {
+                _ = batch.icon(for: data) {
+                    count += 1
+                    return nil
+                }
+            }
+            return count
+        }
+
+        let oversized = Data(count: 64 * 1024 + 1)
+        #expect(attempts([oversized, oversized]) == 2)
+        let large = (0...16).map { Data(repeating: UInt8($0), count: 64 * 1024) }
+        #expect(attempts(large + [large[0], large[16]]) == 18)
+        let small = (0...128).map { Data([UInt8($0)]) }
+        #expect(attempts(small + [small[0], small[128]]) == 130)
     }
 
     @Test("A database locked during a write does not leave a cached miss")
@@ -138,6 +210,11 @@ struct BrowserFaviconCacheTests {
         }
         BrowserFaviconCache.load([request], home: root)
         #expect(BrowserFaviconCache.image(forKey: key)?.size.width == 16)
+    }
+
+    private func safariIcon(_ uuid: String, in directory: URL) -> URL {
+        let name = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
+        return directory.appendingPathComponent(name)
     }
 
     private let chromiumSchema = """

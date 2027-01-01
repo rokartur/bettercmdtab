@@ -27,18 +27,33 @@ enum BrowserFaviconCache {
     struct LoadResult {
         let images: [String: DecodedIcon]
         let complete: Bool
+        // Safari may have a page mapping before its icon file is ready.
+        var retryableURLs = Set<String>()
     }
 
-    /// One database read only. Remember failed decodes too, so tabs sharing
-    /// a corrupt favicon don't each retry it.
-    private struct IconBatch<ID: Hashable> {
-        private var byID: [ID: DecodedIcon?] = [:]
+    /// Keep a bounded set of exact inputs for one database read. A nil
+    /// value remembers a failed decode only for those same bytes.
+    struct IconBatch {
+        private var byData: [Data: DecodedIcon?] = [:]
+        private var remainingBytes = 1024 * 1024
 
-        mutating func icon(for id: ID, decode: () -> DecodedIcon?) -> DecodedIcon? {
-            if let icon = byID[id] { return icon }
+        mutating func icon(for data: Data, decode: () -> DecodedIcon?) -> DecodedIcon? {
+            // Skip hashing inputs larger than a full-size RGBA bitmap.
+            guard data.count <= 64 * 1024 else { return decode() }
+            if let icon = byData[data] { return icon }
             let icon = decode()
-            byID.updateValue(icon, forKey: id)
+            if byData.count < 128, data.count <= remainingBytes {
+                byData.updateValue(icon, forKey: data)
+                remainingBytes -= data.count
+            }
             return icon
+        }
+
+        mutating func icon(at url: URL) -> DecodedIcon? {
+            // Safari can replace an icon in place. Read a fresh, unmapped
+            // copy before comparing it with earlier keys.
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return icon(for: data) { BrowserFaviconCache.decode(data) }
         }
     }
 
@@ -114,7 +129,7 @@ enum BrowserFaviconCache {
                       let cacheKey = key(bundleID: bundleID, url: normalized) else { continue }
                 if let icon = loaded.images[normalized] {
                     images.setObject(CachedImage(icon.image), forKey: cacheKey as NSString, cost: icon.cost)
-                } else if loaded.complete {
+                } else if loaded.complete, !loaded.retryableURLs.contains(normalized) {
                     misses.setObject(1, forKey: cacheKey as NSString)
                 }
             }
@@ -130,7 +145,8 @@ enum BrowserFaviconCache {
                   let statement else { return LoadResult(images: [:], complete: false) }
             defer { sqlite3_finalize(statement) }
             var result: [String: DecodedIcon] = [:]
-            var batch = IconBatch<String>()
+            var batch = IconBatch()
+            var retryableURLs = Set<String>()
             var complete = true
             for url in normalized {
                 // Safari's favicon store strips trailing slashes from page
@@ -154,12 +170,14 @@ enum BrowserFaviconCache {
                     }
                 }
                 guard let uuid else { continue }
-                result[url] = batch.icon(for: uuid) {
-                    let digest = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
-                    return decode(iconsURL.appendingPathComponent(digest))
+                let digest = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
+                if let icon = batch.icon(at: iconsURL.appendingPathComponent(digest)) {
+                    result[url] = icon
+                } else {
+                    retryableURLs.insert(url)
                 }
             }
-            return LoadResult(images: result, complete: complete)
+            return LoadResult(images: result, complete: complete, retryableURLs: retryableURLs)
         } ?? LoadResult(images: [:], complete: false)
     }
 
@@ -215,7 +233,7 @@ enum BrowserFaviconCache {
             var result: [String: DecodedIcon] = [:]
             // SQLite may reuse a bitmap row ID after a browser write between
             // page queries. Share a decode only when the selected bytes match.
-            var batch = IconBatch<Data>()
+            var batch = IconBatch()
             var complete = true
             for url in urls {
                 sqlite3_reset(statement)
@@ -269,11 +287,6 @@ enum BrowserFaviconCache {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
               let size = attributes[.size] as? NSNumber else { return false }
         return size.int64Value > 0
-    }
-
-    private static func decode(_ url: URL) -> DecodedIcon? {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        return decode(data)
     }
 
     private static func decode(_ data: Data) -> DecodedIcon? {
