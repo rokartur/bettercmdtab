@@ -341,10 +341,11 @@ final class SwitcherItemView: NSView, SwitcherItemViewProtocol {
         appNameLabel.textColor = isSelected ? onFillLabel : .labelColor
         titleLabel.textColor = isSelected ? onFillLabel.withAlphaComponent(0.9) : .labelColor
         openLabel.textColor = isSelected ? onFillLabel.withAlphaComponent(0.9) : .secondaryLabelColor
-        // Same for every glyph over that plate; unselected rows keep their
-        // semantic color.
-        for (indicator, iv) in indicatorViews {
-            iv.contentTintColor = indicator.tint(onFill: isSelected ? onFillLabel : nil, accent: accent)
+        // Even assigning the same tint is costly across a large list.
+        // `configure` sets visibility first, so newly shown glyphs get tinted here too.
+        for (indicator, iv) in indicatorViews where !iv.isHidden {
+            let tint = indicator.tint(onFill: isSelected ? onFillLabel : nil, accent: accent)
+            if iv.contentTintColor != tint { iv.contentTintColor = tint }
         }
         renderLetter()
     }
