@@ -133,7 +133,9 @@ struct BrowserFaviconCacheTests {
         #expect(first.complete)
         #expect(first.retryableURLs == Set(urls.prefix(2)))
 
-        let requests = urls.map { BrowserFaviconCache.Request(bundleID: bundleID, url: $0) }
+        let requests = (urls + [urls[0] + "#fragment"]).map {
+            BrowserFaviconCache.Request(bundleID: bundleID, url: $0)
+        }
         func image(_ index: Int) -> NSImage? {
             BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: bundleID, url: urls[index]))
         }
@@ -142,10 +144,42 @@ struct BrowserFaviconCacheTests {
         #expect(image(1) == nil)
         try png(16).write(to: safariIcon("one", in: icons))
         try png(32).write(to: safariIcon("two", in: icons))
+        try database(db, sql: "INSERT INTO page_url VALUES ('\(urls[2])', 'one')")
         BrowserFaviconCache.load(requests, home: root)
         #expect(image(0)?.size.width == 16)
         #expect(image(1)?.size.width == 32)
         #expect(image(2) == nil)
+    }
+
+    @Test("Repeated Safari file failures back off per page and retry after the delay")
+    func safariFileBackoff() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundleID = "com.apple.safari"
+        let directory = root.appendingPathComponent("Library/Safari/Favicon Cache")
+        let icons = directory.appendingPathComponent("favicons")
+        let page = "https://example.test/\(root.lastPathComponent)"
+        let other = page + "/other"
+        try database(directory.appendingPathComponent("favicons.db"), sql: """
+            CREATE TABLE page_url (url TEXT PRIMARY KEY, uuid TEXT);
+            INSERT INTO page_url VALUES ('\(page)', 'one'), ('\(other)', 'one');
+            """)
+        try FileManager.default.createDirectory(at: icons, withIntermediateDirectories: true)
+        let file = safariIcon("one", in: icons)
+        let requests = [page, page + "#fragment"].map { BrowserFaviconCache.Request(bundleID: bundleID, url: $0) }
+        let both = requests + [BrowserFaviconCache.Request(bundleID: bundleID, url: other)]
+        func image(_ url: String) -> NSImage? {
+            BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: bundleID, url: url))
+        }
+
+        BrowserFaviconCache.load(requests, home: root, now: 10)
+        try Data([0]).write(to: file)
+        BrowserFaviconCache.load(both, home: root, now: 11)
+        try png(16).write(to: file)
+        BrowserFaviconCache.load(both, home: root, now: 12)
+        #expect(image(page) == nil)
+        #expect(image(other)?.size.width == 16)
+        BrowserFaviconCache.load(requests, home: root, now: 16)
+        #expect(image(page)?.size.width == 16)
     }
 
     @Test("Safari reopens the same icon file within a batch")
