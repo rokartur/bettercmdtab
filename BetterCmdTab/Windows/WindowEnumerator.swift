@@ -62,9 +62,9 @@ struct TabWindowRef {
     let ref: AXUIElement
     let title: String
     let cgWindowID: CGWindowID
-    /// Preserve discovery order when a bar is unreadable or has duplicate titles.
-    /// Listed windows and previous fronts have no known token order.
-    private(set) var scanIndex: UInt32 = .max
+    /// Token IDs preserve sweep order and let each scan create its own AX
+    /// handle. Listed windows and previous fronts have no token (.max).
+    private(set) var tokenID: UInt32 = .max
 }
 
 /// Hashable wrapper around `AXUIElement` whose equality follows the CF identity
@@ -313,28 +313,33 @@ enum WindowEnumerator {
         wid != 0 && expected.contains(wid) && !covered.contains(wid) && liveID() == wid
     }
 
+    typealias ScannedWindow = (ref: AXUIElement, cgWindowID: CGWindowID, tokenID: UInt32)
+
     // A sweep can rediscover a memoized miss on the way to another window.
     // Replace it only if the previous tabs account for *every* missing ID.
     static func recoverableTabs(
         from previous: [WindowInfo], expected: Set<CGWindowID>, covered: Set<CGWindowID>,
-        liveID: (TabWindowRef) -> CGWindowID
-    ) -> (tabs: [TabWindowRef], retryOnTimeout: Bool) {
+        resolve: (UInt32) -> (AXUIElement, CGWindowID)?
+    ) -> (tabs: [ScannedWindow], retryOnTimeout: Bool) {
         var remaining = expected.subtracting(covered)
         guard !remaining.isEmpty else { return ([], false) }
-        var candidates: [TabWindowRef] = []
+        var candidates: [ScannedWindow] = []
         for window in previous {
             // The caller already checked the front, which can be anywhere in tab-bar order.
             for tab in window.tabWindows where tab.cgWindowID != window.cgWindowID {
-                guard tab.scanIndex != .max, tab.cgWindowID != 0,
+                guard tab.tokenID != .max, tab.cgWindowID != 0,
                       remaining.remove(tab.cgWindowID) != nil else { continue }
-                candidates.append(tab)
-                if remaining.isEmpty {
-                    if candidates.count > 1 { candidates.sort { $0.scanIndex < $1.scanIndex } }
-                    // A previously validated tab can close while another stalls.
-                    // On failure the sweep must recheck even the verified prefix.
-                    guard candidates.allSatisfy({ liveID($0) == $0.cgWindowID }) else { return ([], true) }
-                    return (candidates, false)
+                candidates.append((tab.ref, tab.cgWindowID, tab.tokenID))
+                guard remaining.isEmpty else { continue }
+                if candidates.count > 1 { candidates.sort { $0.tokenID < $1.tokenID } }
+                // A tab can close while another stalls. Discard the whole
+                // batch on failure so the sweep rechecks every live ID.
+                for i in candidates.indices {
+                    guard let (ref, wid) = resolve(candidates[i].tokenID),
+                          wid == candidates[i].cgWindowID else { return ([], true) }
+                    candidates[i].ref = ref
                 }
+                return (candidates, false)
             }
         }
         return ([], false)
@@ -342,20 +347,21 @@ enum WindowEnumerator {
 
     private static let tabIdentityAttributes = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
 
-    // Apply the token sweep's owner and window checks, batching role and
-    // subrole before counting a previously hidden tab towards coverage.
-    private static func liveTabID(_ ref: AXUIElement, pid: pid_t, deadline: TimeInterval) -> CGWindowID {
+    // A full refresh and an observer bump can share the previous snapshot.
+    // Set the short timeout only on a fresh handle, never on a cached tab
+    // that another scan may already be reading at the confirmed timeout.
+    private static func liveTab(_ tokenID: UInt32, pid: pid_t, deadline: TimeInterval) -> (AXUIElement, CGWindowID)? {
         var owner: pid_t = 0
         guard ProcessInfo.processInfo.systemUptime <= deadline,
+              let ref = PrivateAPI.axElement(pid: pid, axId: UInt64(tokenID)),
               AXUIElementGetPid(ref, &owner) == .success, owner == pid,
-              AXUIElementSetMessagingTimeout(ref, preFilterTimeout) == .success else { return 0 }
-        defer { AXUIElementSetMessagingTimeout(ref, confirmedTimeout) }
+              AXUIElementSetMessagingTimeout(ref, preFilterTimeout) == .success else { return nil }
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(ref, tabIdentityAttributes, [], &values) == .success,
               let fields = values as? [String], fields.count == 2,
               fields[0] == kAXWindowRole, acceptedSubroles.contains(fields[1]),
-              ProcessInfo.processInfo.systemUptime <= deadline else { return 0 }
-        return PrivateAPI.cgWindowId(of: ref)
+              ProcessInfo.processInfo.systemUptime <= deadline else { return nil }
+        return (ref, PrivateAPI.cgWindowId(of: ref))
     }
 
     /// Full per-pid window enumeration. Returns the windows plus the
@@ -374,14 +380,12 @@ enum WindowEnumerator {
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, Self.confirmedTimeout)
 
-        var elements: [AXUIElement] = []
+        // Carry both IDs alongside the handle without another AX read or lookup.
+        var elements: [ScannedWindow] = []
         var seenByElement = Set<AXRef>()
         var seenByWid = Set<CGWindowID>()
-        // Remember each accepted element's WindowServer id so the build pass can
-        // stamp `WindowInfo.cgWindowID` without a second `_AXUIElementGetWindow`.
-        var widByElement: [AXRef: CGWindowID] = [:]
 
-        func appendIfNew(_ e: AXUIElement, verifiedID: CGWindowID? = nil) {
+        func appendIfNew(_ e: AXUIElement, verifiedID: CGWindowID? = nil, tokenID: UInt32 = .max) {
             let ref = AXRef(element: e)
             if seenByElement.contains(ref) { return }
             let wid = verifiedID ?? PrivateAPI.cgWindowId(of: e)
@@ -405,8 +409,7 @@ enum WindowEnumerator {
             if seenByWid.contains(wid) { return }
             seenByWid.insert(wid)
             seenByElement.insert(ref)
-            widByElement[ref] = wid
-            elements.append(e)
+            elements.append((e, wid, tokenID))
         }
 
         var windowsValue: AnyObject?
@@ -441,17 +444,16 @@ enum WindowEnumerator {
             needsBruteScan(isRegularApp: isRegularApp, expectedCGWindowIDs: expectedCGWindowIDs,
                            coveredWids: seenByWid, knownUncoverable: knownUncoverable)
         }
-        let preScanRefs = seenByElement
         var needBruteScan = hasGap()
         var retryOnTimeout = false
         if needBruteScan, previous.contains(where: { !$0.tabWindows.isEmpty }) {
             let validationDeadline = ProcessInfo.processInfo.systemUptime + TimeInterval(preFilterTimeout)
-            let recovery = recoverableTabs(from: previous, expected: expectedCGWindowIDs, covered: seenByWid) { tab in
-                liveTabID(tab.ref, pid: pid, deadline: validationDeadline)
+            let recovery = recoverableTabs(from: previous, expected: expectedCGWindowIDs, covered: seenByWid) { tokenID in
+                liveTab(tokenID, pid: pid, deadline: validationDeadline)
             }
             retryOnTimeout = recovery.retryOnTimeout
             if !recovery.tabs.isEmpty {
-                for tab in recovery.tabs { appendIfNew(tab.ref, verifiedID: tab.cgWindowID) }
+                for tab in recovery.tabs { appendIfNew(tab.ref, verifiedID: tab.cgWindowID, tokenID: tab.tokenID) }
                 needBruteScan = hasGap()
             }
         }
@@ -506,7 +508,7 @@ enum WindowEnumerator {
                     }
                 }
 
-                appendIfNew(e)
+                appendIfNew(e, tokenID: UInt32(axId))
                 // Check coverage only after a hit, avoiding set subtraction
                 // on every unused token in a sparse AX tree.
                 if !hasGap() { break }
@@ -541,6 +543,7 @@ enum WindowEnumerator {
         struct RawWindow {
             let element: AXUIElement
             let cgWindowID: CGWindowID
+            let tokenID: UInt32
             let tabs: [AXUIElement]
             let minimized: Bool
             let fullscreen: Bool
@@ -552,7 +555,7 @@ enum WindowEnumerator {
         var raws: [RawWindow] = []
         raws.reserveCapacity(elements.count)
         let isOwnProcess = pid == getpid()
-        for window in elements {
+        for (window, wid, tokenID) in elements {
             AXUIElementSetMessagingTimeout(window, Self.confirmedTimeout)
             var valuesRef: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(window, attrNames, AXCopyMultipleAttributeOptions(rawValue: 0), &valuesRef) == .success,
@@ -570,7 +573,7 @@ enum WindowEnumerator {
             // AXSize is the real size even when Stage Manager gives WindowServer strip-tile bounds.
             if !isOwnProcess, isSmallUntitledDialog(subrole: subrole, title: windowTitle, size: size),
                isChromelessDialog(window) {
-                Log.switcher.debug("dropped chromeless dialog wid \(widByElement[AXRef(element: window)] ?? 0) for pid \(pid)")
+                Log.switcher.debug("dropped chromeless dialog wid \(wid) for pid \(pid)")
                 continue
             }
             // Walking our own AX tree off main re-enters the layout engine (see `isOwnProcess` in SwitcherController).
@@ -588,7 +591,8 @@ enum WindowEnumerator {
 
             raws.append(RawWindow(
                 element: window,
-                cgWindowID: widByElement[AXRef(element: window)] ?? 0,
+                cgWindowID: wid,
+                tokenID: tokenID,
                 tabs: tabs,
                 minimized: minimized,
                 fullscreen: fullscreen,
@@ -651,8 +655,7 @@ enum WindowEnumerator {
             let siblings = resolution.siblingIndices[i] ?? []
             let tabRefs: [TabWindowRef] = siblings.isEmpty ? [] : ([i] + siblings).map { idx in
                 let tab = raws[idx]
-                let index = preScanRefs.contains(AXRef(element: tab.element)) ? UInt32.max : UInt32(idx)
-                return TabWindowRef(ref: tab.element, title: tab.title, cgWindowID: tab.cgWindowID, scanIndex: index)
+                return TabWindowRef(ref: tab.element, title: tab.title, cgWindowID: tab.cgWindowID, tokenID: tab.tokenID)
             }
             // Ordered by the front window's tab bar, so the `\` strip lists the
             // tabs left to right as the app draws them rather than front-first.
