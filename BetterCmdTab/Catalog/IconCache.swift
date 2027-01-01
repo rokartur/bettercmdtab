@@ -21,10 +21,13 @@ enum IconCache {
         let edge: Int
         let badges: Bool
 
-        /// Keep browser sources at full size for badges. Index them in Grid
-        /// and Previews too so switching to List can reuse the same images.
-        func usesFullSizeBrowserIcon(for bundleID: String?, liveBadge: Bool = false) -> Bool {
-            (edge == renderEdge || badges || liveBadge) && BrowserTabs.Family.from(bundleID: bundleID) != nil
+        var browserIconEdge: Int { badges ? renderEdge : edge }
+
+        /// Track small browser icons too so enabling badges invalidates
+        /// only the sources that need more pixels.
+        func browserEdge(for bundleID: String?, liveBadge: Bool = false) -> Int? {
+            guard BrowserTabs.Family.from(bundleID: bundleID) != nil else { return nil }
+            return liveBadge ? renderEdge : browserIconEdge
         }
 
         /// The row can hold an older layout snapshot or move to a denser
@@ -80,8 +83,8 @@ enum IconCache {
             .sink(receiveValue: update)
     }
 
-    /// Reuse full-size browser images across List resizes. Keep only a weak
-    /// index and check cache membership so an eviction or PID reuse wins.
+    /// Only browser images depend on the badge preference. Keep a weak
+    /// index and check cache membership so eviction or PID reuse wins.
     private static let browserIcons = NSMapTable<NSNumber, NSImage>.strongToWeakObjects()
 
     private static func withCachedBrowsers(_ use: (NSNumber, NSImage) -> Void) {
@@ -91,13 +94,26 @@ enum IconCache {
         }
     }
 
+    private static func discardMismatchedBrowsers() {
+        withCachedBrowsers { key, image in
+            if image.size.width != CGFloat(sizing.browserIconEdge) { cache.removeObject(forKey: key) }
+        }
+    }
+
     static func resize(to size: Sizing) {
-        if size.edge != sizing.edge { bundleCache.removeAllObjects() }
+        if size.edge == sizing.edge {
+            sizing = size
+            discardMismatchedBrowsers()
+            return
+        }
+        bundleCache.removeAllObjects()
         // Refilling a cleared NSCache left 96-app lookups much slower
         // after a Grid → List change. Keep the limits on a fresh cache.
         let next: NSCache<NSNumber, NSImage> = iconCache(limit: cache.countLimit)
-        if size.badges || size.edge == renderEdge {
-            withCachedBrowsers { next.setObject($1, forKey: $0, cost: maxBytesPerImage) }
+        withCachedBrowsers { key, image in
+            if image.size.width == CGFloat(size.browserIconEdge) {
+                next.setObject(image, forKey: key, cost: cost(of: image))
+            }
         }
         cache = next
         sizing = size
@@ -222,12 +238,12 @@ enum IconCache {
         // The views hold composites, so a weak browser image would disappear
         // between tabs and make every badge fetch and flatten the same icon.
         let liveBadge = largerEdge == renderEdge && !sizing.badges && Preferences.shared.showBrowserIconOnTabs
-        let fullSizeBrowser = sizing.usesFullSizeBrowserIcon(for: bundleID, liveBadge: liveBadge)
-        let edge = fullSizeBrowser ? renderEdge : sizing.edge
+        let browserEdge = sizing.browserEdge(for: bundleID, liveBadge: liveBadge)
+        let edge = browserEdge ?? sizing.edge
         if let largerEdge, largerEdge > edge { return largerIcon(image, edge: largerEdge, key: key) }
         let flat = flattened(image, edge: edge) ?? image
         cache.setObject(flat, forKey: key, cost: cost(of: flat))
-        if fullSizeBrowser { browserIcons.setObject(flat, forKey: key) }
+        if browserEdge != nil { browserIcons.setObject(flat, forKey: key) }
         return flat
     }
 
@@ -269,9 +285,7 @@ enum IconCache {
         badgedCache.removeAllObjects()
         // The user can turn badges on and back off in the same visible
         // session, so no change of size will drop those promoted sources.
-        if !sizing.badges, sizing.edge < renderEdge {
-            withCachedBrowsers { key, _ in cache.removeObject(forKey: key) }
-        }
+        if !sizing.badges, sizing.edge < renderEdge { discardMismatchedBrowsers() }
     }
 
     /// Composite the source browser's app icon onto the favicon's bottom-right

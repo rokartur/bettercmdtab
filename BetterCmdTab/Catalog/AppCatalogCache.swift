@@ -37,6 +37,9 @@ final class AppCatalogCache {
     /// Whether the switcher panel is on screen. Title-change notifications are
     /// only acted on while this is true. Set via `setPanelVisible`.
     private var panelVisible = false
+    /// The reveal timer holds a layout snapshot too. Keep this separate
+    /// from visibility so priming never enables AX title updates.
+    var panelPrimed = false
     private var pendingRefresh = false
     private var pendingBumps: Set<pid_t> = []
     /// One re-scan per pid once a live resize settles, not one per resize event.
@@ -138,6 +141,7 @@ final class AppCatalogCache {
         iconSizing = nil
         pendingIconSize = nil
         lifecycleGeneration &+= 1
+        panelPrimed = false
         panelVisible = false
         axCatalogPanelVisible.withLock { $0 = false }
 
@@ -420,10 +424,10 @@ final class AppCatalogCache {
         }
     }
 
-    private func updateIconSize(_ size: IconCache.Sizing) {
-        // A visible panel keeps its layout snapshot. A denser display can
-        // request larger icons for just the rows it rebinds until dismissal.
-        if panelVisible {
+    func updateIconSize(_ size: IconCache.Sizing) {
+        // Keep the session's warm rasters until commit or cancellation.
+        // A denser display can still request larger icons for visible rows.
+        if panelPrimed || panelVisible {
             pendingIconSize = size
             return
         }

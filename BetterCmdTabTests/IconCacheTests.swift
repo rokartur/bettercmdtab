@@ -64,21 +64,62 @@ struct IconCacheTests {
     @Test func badgesOnlyNeedTheLargerSourceForSupportedBrowsers() {
         let list = IconCache.Sizing(edge: edge(), badges: false)
         let badged = IconCache.Sizing(edge: edge(), badges: true)
-        #expect(!list.usesFullSizeBrowserIcon(for: "com.apple.Safari"))
-        #expect(list.usesFullSizeBrowserIcon(for: "com.apple.Safari", liveBadge: true))
-        #expect(!list.usesFullSizeBrowserIcon(for: "com.apple.iCal", liveBadge: true))
-        #expect(badged.usesFullSizeBrowserIcon(for: "com.apple.Safari"))
-        #expect(badged.usesFullSizeBrowserIcon(for: "com.google.Chrome"))
-        #expect(!badged.usesFullSizeBrowserIcon(for: "com.apple.iCal"))
-        #expect(!badged.usesFullSizeBrowserIcon(for: nil))
+        #expect(list.browserEdge(for: "com.apple.Safari") == 54)
+        #expect(list.browserEdge(for: "com.apple.Safari", liveBadge: true) == 256)
+        #expect(list.browserEdge(for: "com.apple.iCal", liveBadge: true) == nil)
+        #expect(badged.browserEdge(for: "com.apple.Safari") == 256)
+        #expect(badged.browserEdge(for: "com.google.Chrome") == 256)
+        #expect(badged.browserEdge(for: "com.apple.iCal") == nil)
+        #expect(badged.browserEdge(for: nil) == nil)
     }
 
     @Test func fullLayoutsAlsoIdentifyBrowserSourcesForALaterListReveal() {
         let grid = IconCache.Sizing.full
-        #expect(grid.usesFullSizeBrowserIcon(for: "com.apple.Safari"))
-        #expect(grid.usesFullSizeBrowserIcon(for: "com.google.Chrome"))
-        #expect(!grid.usesFullSizeBrowserIcon(for: "com.apple.iCal"))
-        #expect(!grid.usesFullSizeBrowserIcon(for: nil))
+        #expect(grid.browserEdge(for: "com.apple.Safari") == 256)
+        #expect(grid.browserEdge(for: "com.google.Chrome") == 256)
+        #expect(grid.browserEdge(for: "com.apple.iCal") == nil)
+        #expect(grid.browserEdge(for: nil) == nil)
+    }
+
+    @Test func primedSessionKeepsItsLayoutUntilDismissal() async {
+        let original = IconCache.sizing
+        defer { IconCache.resize(to: original) }
+        let catalog = AppCatalogCache()
+        let list = IconCache.Sizing(edge: 54, badges: false)
+        IconCache.resize(to: .full)
+        catalog.panelPrimed = true
+        catalog.updateIconSize(list)
+        #expect(IconCache.sizing == .full)
+        catalog.panelPrimed = false
+        catalog.setPanelVisible(false)
+        #expect(IconCache.sizing == .full)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(IconCache.sizing == list)
+    }
+
+    @Test func togglingBadgesKeepsWarmNonBrowserIcons() throws {
+        let original = IconCache.sizing
+        defer {
+            IconCache.clear()
+            IconCache.resize(to: original)
+        }
+        let app = NSRunningApplication.current
+        let running = SwitcherRow(app: app, window: nil, windowTitle: "", isMinimized: false)
+        let launchable = SwitcherRow(launchable: InstalledApp(
+            name: "Test", bundleID: "test.invalid.list-icons.badges", url: Bundle.main.bundleURL
+        ))
+        IconCache.resize(to: .init(edge: 54, badges: false))
+        IconCache.prewarm(pids: [app.pid])
+        let appIcon = try #require(IconCache.icon(for: running, listIconSize: 27))
+        let bundleIcon = try #require(IconCache.icon(for: launchable, listIconSize: 27))
+        for badges in [true, false] {
+            IconCache.resize(to: .init(edge: 54, badges: badges))
+            if !badges { IconCache.clearBadges() }
+            #expect(IconCache.icon(for: running, listIconSize: 27) === appIcon)
+            #expect(IconCache.icon(for: launchable, listIconSize: 27) === bundleIcon)
+        }
     }
 
     @Test func launchableIconsAreReusedAtTheConfiguredSize() throws {

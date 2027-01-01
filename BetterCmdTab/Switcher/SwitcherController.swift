@@ -2173,6 +2173,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     cache.retryFailedAXObservers()
                 }
             }
+            cache.panelPrimed = newValue.isPrimed
             hotkey.setSwitching(newValue.isSwitching)
             // Mirror the *visible* edge separately: the tap gates the in-panel
             // action keys + letter-jump on this so a panel-less `.primed` never
