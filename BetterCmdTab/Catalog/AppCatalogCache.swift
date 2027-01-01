@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import Combine
 import os
 
 /// File-scope mirror of the panel-visible state. The AX observer callback is a C
@@ -68,6 +69,9 @@ final class AppCatalogCache {
     /// full sweep. Evicted with the pid's entry and on observer teardown.
     private var pidCoverage: [pid_t: (expected: Set<CGWindowID>, uncoverable: Set<CGWindowID>)] = [:]
     private weak var mru: MRUTracker?
+    private var iconSizing: AnyCancellable?
+    private var pendingIconSize: IconCache.Sizing?
+    private var iconWarmupScheduled = false
     private var observers: [NSObjectProtocol] = []
     private var unlockObserver: NSObjectProtocol?
     private var axObservers: [pid_t: AXObserver] = [:]
@@ -118,6 +122,7 @@ final class AppCatalogCache {
         isRunning = true
         lifecycleGeneration &+= 1
         self.mru = mru
+        iconSizing = IconCache.observeSizing { [weak self] size in self?.updateIconSize(size) }
         installWorkspaceObservers()
         installAXObserversForAllApps()
         scheduleFullRefresh()
@@ -130,6 +135,8 @@ final class AppCatalogCache {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        iconSizing = nil
+        pendingIconSize = nil
         lifecycleGeneration &+= 1
         panelVisible = false
         axCatalogPanelVisible.withLock { $0 = false }
@@ -173,6 +180,12 @@ final class AppCatalogCache {
         // `handleAXNotification` / `kAXTitleChangedNotification`).
         panelVisible = visible
         axCatalogPanelVisible.withLock { $0 = visible }
+        if !visible, pendingIconSize != nil {
+            // Commit still has to hide the panel. Leave cache work until after it does.
+            DispatchQueue.main.async { [weak self] in
+                if let size = self?.pendingIconSize { self?.updateIconSize(size) }
+            }
+        }
     }
 
     /// Re-scans the apps whose titles changed since the last call, so an opening
@@ -399,24 +412,50 @@ final class AppCatalogCache {
                     self.entries[$0.key] != nil || self.pidBumpInFlight.contains($0.key)
                 }
                 self.pendingRefresh = false
-                // Warm the most-recently-used app icons off the show path so the
-                // first reveal doesn't flatten them synchronously on main (see
-                // IconCache.prewarm). MRU order first so the apps most likely to
-                // top the panel warm first. Skip while the panel is up: its
-                // visible rows are already cached, so this would only flatten
-                // off-screen apps and compete with the live session.
-                if !self.panelVisible {
-                    let mruOrder = self.mru?.order ?? []
-                    let inMru = Set(mruOrder)
-                    let ordered = mruOrder.filter { fresh.keys.contains($0) }
-                        + fresh.keys.filter { !inMru.contains($0) }
-                    IconCache.prewarm(pids: ordered)
-                }
+                self.prewarmIcons(in: fresh)
                 let pending = self.pendingOneShotCompletions
                 self.pendingOneShotCompletions.removeAll()
                 for cb in pending { cb() }
             }
         }
+    }
+
+    private func updateIconSize(_ size: IconCache.Sizing) {
+        // A visible session keeps its layout snapshot. Leave its warm icons
+        // alone unless a newly connected display needs more backing pixels.
+        let current = IconCache.sizing
+        if panelVisible {
+            pendingIconSize = size
+            if size.listPoints == current.listPoints, size.edge > current.edge {
+                IconCache.resize(to: size)
+            }
+            return
+        }
+        guard size != current || pendingIconSize != nil else { return }
+        pendingIconSize = nil
+        if size != current { IconCache.resize(to: size) }
+        // Wait for the default mode so dragging the size slider doesn't
+        // flatten the whole catalog at every tick of the tracking loop.
+        guard !entries.isEmpty, !iconWarmupScheduled else { return }
+        iconWarmupScheduled = true
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.iconWarmupScheduled = false
+                if self.isRunning { self.prewarmIcons(in: self.entries) }
+            }
+        }
+    }
+
+    /// Warm in MRU order after a scan or icon size change. Reuse the live
+    /// catalog so a display or layout change never requires a new AX scan.
+    private func prewarmIcons(in entries: [pid_t: AppCacheEntry]) {
+        guard !panelVisible else { return }
+        let mruOrder = mru?.order ?? []
+        let inMru = Set(mruOrder)
+        let ordered = mruOrder.filter { entries.keys.contains($0) }
+            + entries.keys.filter { !inMru.contains($0) }
+        IconCache.prewarm(pids: ordered)
     }
 
     nonisolated private static func computeEntries(previous: [pid_t: AppCacheEntry]) -> [pid_t: AppCacheEntry] {

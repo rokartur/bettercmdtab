@@ -1,28 +1,75 @@
 import AppKit
+import Combine
 
 @MainActor
 enum IconCache {
-    /// Floor on cached entries per cache. Halved from 64 → 32 once
-    /// `prewarm` was dropped: cache fills on demand, not all at launch, so
-    /// the working set in steady state is closer to "apps the user actually
-    /// invokes" than "every running process". The running-app cache grows
-    /// past this with the live catalog (see `sizeToCatalog`) so a panel
-    /// listing >32 apps doesn't evict its own working set every reveal.
+    /// The running-app cache grows with the live catalog (see `sizeToCatalog`)
+    /// so a panel listing >32 apps doesn't evict its own working set every reveal.
     private static let capacity = 32
     /// Ceiling when sizing to the live catalog — bounds the cost limit
     /// (~33 MB at 128 × 262 KB) for pathological app counts; NSCache still
     /// evicts under memory pressure below this.
     private static let maxCapacity = 128
-    /// Edge length (px) of the flattened raster we cache. Sized just above the
-    /// largest *typical* on-screen tile: the default "Medium" panel scale
-    /// renders icons at ~77pt → 154px on a 2x Mac, and "Large" pushes the
-    /// tile to ~190px. 256 keeps the largest case crisp while shaving 36%
-    /// off the per-entry RAM (320² → 256²).
-    private static let renderEdge = 256
-    /// Byte cost of one flattened entry (used as the NSCache cost). A 256²
-    /// RGBA bitmap is ~262 KB, so the cap doubles as a real memory ceiling
-    /// (~8 MB per cache, ~16 MB across both — down from ~52 MB).
-    private static let bytesPerImage = renderEdge * renderEdge * 4
+    /// Grid's 128 pt canvas at 2×. Previews also use this as a placeholder.
+    nonisolated private static let renderEdge = 256
+    private static let maxBytesPerImage = renderEdge * renderEdge * 4
+    private(set) static var sizing = Sizing.full
+
+    struct Sizing: Equatable {
+        static let full = Sizing(edge: renderEdge, listPoints: 0, badges: false)
+        let edge: Int
+        let listPoints: CGFloat
+        let badges: Bool
+
+        /// A 128 px favicon composite needs a larger browser badge than a List row.
+        func edge(for bundleID: String?) -> Int {
+            badges && BrowserTabs.Family.from(bundleID: bundleID) != nil ? renderEdge : edge
+        }
+    }
+
+    /// One raster per app, large enough for every configured reveal. Fitting
+    /// can only shrink these metrics. Mixed shortcuts, shelves and mirrors
+    /// must never force a new icon lookup when the user switches between them.
+    static func resolveSizing(layout: SwitcherLayoutMode, percent: Int, shelf: WindowShelf,
+                              overrides: [String: ShortcutOverride], dockPreviews: Bool,
+                              badges: Bool, backingScale: CGFloat) -> Sizing {
+        guard layout == .list, shelf.layoutMode?.isGridLike != true, !dockPreviews else { return .full }
+        var largest = Preferences.clampPanelScalePercent(percent)
+        for option in overrides.values {
+            guard option.layoutMode?.isGridLike != true,
+                  option.windowShelf?.layoutMode?.isGridLike != true else { return .full }
+            if let value = option.panelScalePercent { largest = max(largest, Preferences.clampPanelScalePercent(value)) }
+        }
+        let metrics = SwitcherMetrics.forScale(SwitcherMetrics.scale(forPercent: largest))
+        let pixels = ceil(metrics.iconSize * backingScale)
+        guard pixels > 0, pixels < CGFloat(renderEdge) else { return .full }
+        return Sizing(edge: Int(pixels), listPoints: metrics.iconSize, badges: badges)
+    }
+
+    /// Resolve at startup and on settings or display changes. Sizing a running
+    /// app cache hit requires no screen, preference or bundle ID lookup.
+    static func observeSizing(_ update: @escaping (Sizing) -> Void) -> AnyCancellable {
+        let prefs = Preferences.shared
+        let scale = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .map { _ in () }.prepend(())
+            .map { NSScreen.screens.lazy.map(\.backingScaleFactor).max() ?? 2 }
+        return prefs.$switcherLayoutMode
+            .combineLatest(prefs.$panelScalePercent, prefs.$windowShelf, prefs.$shortcutOverrides)
+            .combineLatest(prefs.$dockPreviews, prefs.$showBrowserIconOnTabs, scale)
+            .map { settings, dock, badges, scale in
+                let (layout, percent, shelf, overrides) = settings
+                return resolveSizing(layout: layout, percent: percent, shelf: shelf, overrides: overrides,
+                                     dockPreviews: dock, badges: badges, backingScale: scale)
+            }
+            .removeDuplicates()
+            .sink(receiveValue: update)
+    }
+
+    static func resize(to size: Sizing) {
+        if size.edge != sizing.edge { bundleCache.removeAllObjects() }
+        sizing = size
+        cache.removeAllObjects()
+    }
 
     /// `NSCache` rather than a hand-rolled LRU dict so the system can evict
     /// flattened icons automatically under memory pressure (and the count/cost
@@ -30,7 +77,7 @@ enum IconCache {
     private static let cache: NSCache<NSNumber, NSImage> = {
         let c = NSCache<NSNumber, NSImage>()
         c.countLimit = capacity
-        c.totalCostLimit = capacity * bytesPerImage
+        c.totalCostLimit = capacity * maxBytesPerImage
         return c
     }()
     /// Sibling cache for launchable + recently-closed rows that have no pid.
@@ -40,11 +87,11 @@ enum IconCache {
     private static let bundleCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = capacity
-        c.totalCostLimit = capacity * bytesPerImage
+        c.totalCostLimit = capacity * maxBytesPerImage
         return c
     }()
 
-    static func icon(for row: SwitcherRow) -> NSImage? {
+    static func icon(for row: SwitcherRow, listIconSize: CGFloat? = nil) -> NSImage? {
         if let tab = row.browserTab,
            let key = BrowserFaviconCache.key(bundleID: row.bundleIdentifier, url: tab.url),
            let favicon = BrowserFaviconCache.image(forKey: key) {
@@ -67,28 +114,40 @@ enum IconCache {
             )
             return composite
         }
-        return appIcon(for: row)
+        return appIcon(for: row, listIconSize: listIconSize)
     }
 
-    private static func appIcon(for row: SwitcherRow) -> NSImage? {
+    private static func appIcon(for row: SwitcherRow, listIconSize: CGFloat? = nil) -> NSImage? {
+        // A reveal can already hold a settings snapshot when the user changes
+        // layouts. Never stretch a List bitmap into a larger row, tile or badge.
+        let needsUpgrade = sizing.edge < renderEdge && (listIconSize ?? .infinity) > sizing.listPoints
         if let pid = row.pid {
             let key = NSNumber(value: pid)
-            if let cached = cache.object(forKey: key) { return cached }
-            guard let app = row.app, let source = dockIcon(of: app) else { return row.icon }
-            let flat = flattened(source) ?? source
-            cache.setObject(flat, forKey: key, cost: bytesPerImage)
-            return flat
+            if let cached = cache.object(forKey: key), !needsUpgrade || cached.size.width == CGFloat(renderEdge) {
+                return cached
+            }
+            guard let app = row.app else { return row.icon }
+            return cacheIcon(of: app, forKey: key, fullSize: needsUpgrade) ?? row.icon
         }
         // No pid → launchable, recently-closed or Handoff. Key by bundle ID so a
         // search session that lists the same apps on every keystroke reads
         // from memory instead of round-tripping `NSWorkspace`.
         guard let bundleID = row.bundleIdentifier, !bundleID.isEmpty else { return row.icon }
         let key = bundleID as NSString
-        if let cached = bundleCache.object(forKey: key) { return cached }
+        if let cached = bundleCache.object(forKey: key), !needsUpgrade || cached.size.width == CGFloat(renderEdge) {
+            return cached
+        }
         guard let source = DockTileIcon.image(bundleIdentifier: bundleID) ?? row.icon else { return nil }
-        let flat = flattened(source) ?? source
-        bundleCache.setObject(flat, forKey: key, cost: bytesPerImage)
+        let flat = flattened(source, edge: needsUpgrade ? renderEdge : sizing.edge) ?? source
+        bundleCache.setObject(flat, forKey: key, cost: cost(of: flat))
         return flat
+    }
+
+    private static func cost(of image: NSImage) -> Int {
+        guard sizing.edge < renderEdge, let rep = image.representations.first as? NSBitmapImageRep else {
+            return maxBytesPerImage
+        }
+        return rep.bytesPerRow * rep.pixelsHigh
     }
 
     static func evict(_ pid: pid_t) {
@@ -102,13 +161,20 @@ enum IconCache {
         }
     }
 
-    private static func dockIcon(of app: NSRunningApplication) -> NSImage? {
+    @discardableResult
+    private static func cacheIcon(of app: NSRunningApplication, forKey key: NSNumber, fullSize: Bool = false) -> NSImage? {
         let bundleID = app.bundleIdentifier
+        let image: NSImage?
         if SwitcherRow.isSteamHelper(bundleID),
            let steam = NSRunningApplication.runningApplications(withBundleIdentifier: "com.valvesoftware.steam").first {
-            return steam.icon ?? app.icon
+            image = steam.icon ?? app.icon
+        } else {
+            image = DockTileIcon.image(bundleIdentifier: bundleID, bundleURL: app.bundleURL) ?? app.icon
         }
-        return DockTileIcon.image(bundleIdentifier: bundleID, bundleURL: app.bundleURL) ?? app.icon
+        guard let image else { return nil }
+        let flat = flattened(image, edge: fullSize ? renderEdge : sizing.edge(for: bundleID)) ?? image
+        cache.setObject(flat, forKey: key, cost: cost(of: flat))
+        return flat
     }
 
     static func clear() {
@@ -321,7 +387,7 @@ enum IconCache {
         let limit = min(maxCapacity, max(capacity, count + 8))
         guard limit != cache.countLimit else { return }
         cache.countLimit = limit
-        cache.totalCostLimit = limit * bytesPerImage
+        cache.totalCostLimit = limit * maxBytesPerImage
     }
 
     /// Flatten one chunk of `pids` on the main actor, then yield the run loop
@@ -333,10 +399,8 @@ enum IconCache {
         for i in start..<end {
             let key = NSNumber(value: pids[i])
             guard cache.object(forKey: key) == nil,
-                  let app = NSRunningApplication(processIdentifier: pids[i]),
-                  let source = dockIcon(of: app) else { continue }
-            let flat = flattened(source) ?? source
-            cache.setObject(flat, forKey: key, cost: bytesPerImage)
+                  let app = NSRunningApplication(processIdentifier: pids[i]) else { continue }
+            cacheIcon(of: app, forKey: key)
         }
         guard end < pids.count else { return }
         RunLoop.main.perform(inModes: [.common]) {
@@ -361,8 +425,18 @@ enum IconCache {
     /// this off the main thread raised
     /// `NSInternalInconsistencyException: Modifications to the layout
     /// engine must not be performed from a background thread...`
-    private static func flattened(_ image: NSImage) -> NSImage? {
-        renderBitmap(edge: renderEdge) { size in
+    private static func flattened(_ image: NSImage, edge: Int) -> NSImage? {
+        renderBitmap(edge: edge) { size in
+            // Asking IconServices to draw directly at List size can select
+            // different artwork. Resolve the same rendition as Grid, then
+            // keep only the pixels the row can display.
+            if edge < renderEdge, let context = NSGraphicsContext.current {
+                var rect = NSRect(origin: .zero, size: NSSize(width: renderEdge, height: renderEdge))
+                if let source = image.cgImage(forProposedRect: &rect, context: context, hints: nil) {
+                    context.cgContext.draw(source, in: NSRect(origin: .zero, size: size))
+                    return
+                }
+            }
             image.draw(
                 in: NSRect(origin: .zero, size: size),
                 from: .zero,
