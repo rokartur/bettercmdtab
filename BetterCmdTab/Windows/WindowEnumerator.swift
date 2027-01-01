@@ -62,6 +62,9 @@ struct TabWindowRef {
     let ref: AXUIElement
     let title: String
     let cgWindowID: CGWindowID
+    /// Preserve discovery order when a bar is unreadable or has duplicate titles.
+    /// Listed windows and previous fronts have no known token order.
+    private(set) var scanIndex: UInt32 = .max
 }
 
 /// Hashable wrapper around `AXUIElement` whose equality follows the CF identity
@@ -120,6 +123,10 @@ enum WindowEnumerator {
     private static let bruteForceTimeBudget: TimeInterval = 0.25
     private static let preFilterTimeout: Float = 0.025
     private static let confirmedTimeout: Float = 0.2
+    private static let acceptedSubroles: Set<String> = [
+        kAXStandardWindowSubrole as String,
+        kAXDialogSubrole as String,
+    ]
 
     /// Lowest CGWindow level we treat as a non-switchable overlay: Dock level
     /// (20). Windows at this level and above are system surfaces (Dock, menus,
@@ -306,6 +313,46 @@ enum WindowEnumerator {
         wid != 0 && expected.contains(wid) && !covered.contains(wid) && liveID() == wid
     }
 
+    // Only pay for live checks when the previous groups can replace the whole
+    // sweep. Stop at the first failure to leave time for token discovery.
+    static func recoverableTabs(from previous: [WindowInfo], missing: Set<CGWindowID>,
+                                liveID: (TabWindowRef) -> CGWindowID) -> ArraySlice<TabWindowRef> {
+        guard !missing.isEmpty else { return [] }
+        var remaining = missing
+        var candidates: [TabWindowRef] = []
+        for window in previous {
+            // The caller already checked the front, which can be anywhere in tab-bar order.
+            for tab in window.tabWindows where tab.cgWindowID != window.cgWindowID {
+                guard tab.scanIndex != .max, tab.cgWindowID != 0,
+                      remaining.remove(tab.cgWindowID) != nil else { continue }
+                candidates.append(tab)
+                if remaining.isEmpty {
+                    if candidates.count > 1 { candidates.sort { $0.scanIndex < $1.scanIndex } }
+                    return candidates.prefix { liveID($0) == $0.cgWindowID }
+                }
+            }
+        }
+        return []
+    }
+
+    private static let tabIdentityAttributes = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+
+    // Apply the token sweep's owner and window checks, batching role and
+    // subrole before counting a previously hidden tab towards coverage.
+    private static func liveTabID(_ ref: AXUIElement, pid: pid_t, deadline: TimeInterval) -> CGWindowID {
+        var owner: pid_t = 0
+        guard ProcessInfo.processInfo.systemUptime <= deadline,
+              AXUIElementGetPid(ref, &owner) == .success, owner == pid,
+              AXUIElementSetMessagingTimeout(ref, preFilterTimeout) == .success else { return 0 }
+        defer { AXUIElementSetMessagingTimeout(ref, confirmedTimeout) }
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(ref, tabIdentityAttributes, [], &values) == .success,
+              let fields = values as? [String], fields.count == 2,
+              fields[0] == kAXWindowRole, acceptedSubroles.contains(fields[1]),
+              ProcessInfo.processInfo.systemUptime <= deadline else { return 0 }
+        return PrivateAPI.cgWindowId(of: ref)
+    }
+
     /// Full per-pid window enumeration. Returns the windows plus the
     /// `uncoverableWids` the caller should memoize (keyed on this same
     /// `expectedCGWindowIDs`) to short-circuit `needsBruteScan` next time.
@@ -385,27 +432,51 @@ enum WindowEnumerator {
         // other-Space windows are already covered). The brute-force token scan
         // would only rediscover windows that have a CGWindowID, so there is
         // nothing for it to find — skip it.
-        let needBruteScan = needsBruteScan(
-            isRegularApp: isRegularApp,
-            expectedCGWindowIDs: expectedCGWindowIDs,
-            coveredWids: seenByWid,
-            knownUncoverable: knownUncoverable
-        )
+        func hasGap() -> Bool {
+            needsBruteScan(isRegularApp: isRegularApp, expectedCGWindowIDs: expectedCGWindowIDs,
+                           coveredWids: seenByWid, knownUncoverable: knownUncoverable)
+        }
+        let preScanRefs = seenByElement
+        var needBruteScan = hasGap()
+        let scanStart = needBruteScan ? ProcessInfo.processInfo.systemUptime : 0
+        let hasPreviousTabs = needBruteScan && previous.contains { !$0.tabWindows.isEmpty }
+        var validated: ArraySlice<TabWindowRef> = []
+        if hasPreviousTabs {
+            let missing = expectedCGWindowIDs.subtracting(seenByWid).subtracting(knownUncoverable)
+            // Spend at most one prefilter interval starting speculative reads,
+            // leaving the rest of the original sweep budget for discovery.
+            let validationDeadline = scanStart + TimeInterval(preFilterTimeout)
+            validated = recoverableTabs(from: previous, missing: missing) { tab in
+                liveTabID(tab.ref, pid: pid, deadline: validationDeadline)
+            }
+            if validated.count == missing.count {
+                for tab in validated { appendIfNew(tab.ref, verifiedID: tab.cgWindowID) }
+                needBruteScan = hasGap()
+            }
+        }
 
+        var memoizable = expectedCGWindowIDs
         if needBruteScan {
-            let acceptedSubroles: Set<String> = [
-                kAXStandardWindowSubrole as String,
-                kAXDialogSubrole as String,
-            ]
-            let deadline = ProcessInfo.processInfo.systemUptime + bruteForceTimeBudget
+            let deadline = scanStart + bruteForceTimeBudget
             for axId in bruteForceIDs {
                 // Wasted-work bound: an unresolvable CG id keeps `isSubset` from
                 // ever completing, so cap the sweep by the time it actually costs.
                 if ProcessInfo.processInfo.systemUptime > deadline {
+                    // A timed-out rescan can miss both old and newly added
+                    // tabs. Keep only proven misses until discovery completes.
+                    if hasPreviousTabs { memoizable = knownUncoverable }
                     Log.switcher.debug("brute AX scan: stopping at id \(axId) for pid \(pid) — \(bruteForceTimeBudget)s budget spent (\(seenByWid.count) found, CG hint not fully covered)")
                     break
                 }
                 guard let e = PrivateAPI.axElement(pid: pid, axId: axId) else { continue }
+                // A stale sibling's replacement may now have an earlier token.
+                // Keep discovery order, skipping AX reads only at a verified hit.
+                if let tab = validated.first, AXRef(element: e) == AXRef(element: tab.ref) {
+                    validated.removeFirst()
+                    appendIfNew(e, verifiedID: tab.cgWindowID)
+                    if validated.isEmpty && !hasGap() { break }
+                    continue
+                }
                 AXUIElementSetMessagingTimeout(e, Self.preFilterTimeout)
 
                 var elemPid: pid_t = 0
@@ -441,24 +512,15 @@ enum WindowEnumerator {
                 }
 
                 appendIfNew(e)
-                // Coverage can change only here. Avoid set subtraction on
-                // every unused token in a sparse AX tree.
-                if !needsBruteScan(
-                    isRegularApp: isRegularApp,
-                    expectedCGWindowIDs: expectedCGWindowIDs,
-                    coveredWids: seenByWid,
-                    knownUncoverable: knownUncoverable
-                ) { break }
+                // Check coverage only after a hit, avoiding set subtraction
+                // on every unused token in a sparse AX tree.
+                if !hasGap() { break }
             }
         }
 
         var infos: [WindowInfo] = []
         infos.reserveCapacity(elements.count)
 
-        let acceptedSubroles: Set<String> = [
-            kAXStandardWindowSubrole as String,
-            kAXDialogSubrole as String,
-        ]
         // Fetch the per-window attributes in a single AX round-trip rather
         // than one per attribute. The scan is bound by cross-process AX IPC
         // latency, not CPU, so collapsing them to 1 per window is the largest
@@ -593,7 +655,9 @@ enum WindowEnumerator {
         for (i, raw) in raws.enumerated() where resolution.keep[i] {
             let siblings = resolution.siblingIndices[i] ?? []
             let tabRefs: [TabWindowRef] = siblings.isEmpty ? [] : ([i] + siblings).map { idx in
-                TabWindowRef(ref: raws[idx].element, title: raws[idx].title, cgWindowID: raws[idx].cgWindowID)
+                let tab = raws[idx]
+                let index = preScanRefs.contains(AXRef(element: tab.element)) ? UInt32.max : UInt32(idx)
+                return TabWindowRef(ref: tab.element, title: tab.title, cgWindowID: tab.cgWindowID, scanIndex: index)
             }
             // Ordered by the front window's tab bar, so the `\` strip lists the
             // tabs left to right as the app draws them rather than front-first.
@@ -613,9 +677,8 @@ enum WindowEnumerator {
             ))
         }
 
-        // Wids the CG hint listed but no accepted AX window covered — memoize so
-        // the next refresh with the same hint skips the brute sweep entirely.
-        let uncoverable = uncoverableWids(expectedCGWindowIDs: expectedCGWindowIDs, coveredWids: seenByWid)
+        // Proven misses let the next refresh with the same CG hint skip the sweep.
+        let uncoverable = uncoverableWids(expectedCGWindowIDs: memoizable, coveredWids: seenByWid)
         return (sortedByZOrder(infos, cgZOrder: cgZOrder), uncoverable)
     }
 

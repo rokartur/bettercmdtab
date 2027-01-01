@@ -48,6 +48,66 @@ struct WindowEnumeratorTests {
         #expect(!WindowEnumerator.canRecover(42, expected: [42], covered: [], liveID: 43))
     }
 
+    private func collapsedWindow(_ front: CGWindowID, tabs: [CGWindowID], bar: [String] = []) -> WindowInfo {
+        let ref = AXUIElementCreateSystemWide()
+        let refs = tabs.enumerated().map { index, wid in
+            TabWindowRef(ref: ref, title: String(wid), cgWindowID: wid, scanIndex: UInt32(index))
+        }
+        return WindowInfo(ref: ref, cgWindowID: front, title: "", isMinimized: false,
+                          tabWindows: WindowEnumerator.orderTabWindows(refs, byTitles: bar))
+    }
+
+    @Test func recoveryRestoresDiscoveryOrderBeforeReadingTheCurrentBar() {
+        let window = collapsedWindow(1, tabs: [1, 7, 3], bar: ["3", "1", "7"])
+        #expect(window.tabWindows.map(\.cgWindowID) == [3, 1, 7])
+        let tabs = WindowEnumerator.recoverableTabs(from: [window], missing: [3, 7]) { $0.cgWindowID }
+        #expect(tabs.map(\.cgWindowID) == [7, 3])
+    }
+
+    @Test func formerlyListedTabsNeedFreshDiscoveryOrder() {
+        let ref = AXUIElementCreateSystemWide()
+        let listed = TabWindowRef(ref: ref, title: "Listed", cgWindowID: 2)
+        let previous = WindowInfo(ref: ref, cgWindowID: 1, title: "", isMinimized: false, tabWindows: [listed])
+        let tabs = WindowEnumerator.recoverableTabs(from: [previous], missing: [2]) { _ in
+            Issue.record("An AX list does not establish token order")
+            return 2
+        }
+        #expect(tabs.isEmpty)
+    }
+
+    @Test func recoverOnlyMissingSiblingsAcrossGroups() {
+        // The front can be anywhere in tab-bar order. AX now lists tab 3,
+        // and tab 4 has closed. Neither needs a live lookup.
+        let previous = [collapsedWindow(1, tabs: [2, 1, 3, 4]), collapsedWindow(5, tabs: [5, 6])]
+        var checked: [CGWindowID] = []
+        let tabs = WindowEnumerator.recoverableTabs(from: previous, missing: [2, 6]) { tab in
+            checked.append(tab.cgWindowID)
+            return tab.cgWindowID
+        }
+        #expect(checked == [2, 6])
+        #expect(tabs.map(\.cgWindowID) == [2, 6])
+    }
+
+    @Test(arguments: [Set<CGWindowID>(), [1], [0], [2, 7]])
+    func skipTabLookupsWhenTheyCannotReplaceTheSweep(missing: Set<CGWindowID>) {
+        let previous = [collapsedWindow(1, tabs: [0, 2, 1])]
+        let tabs = WindowEnumerator.recoverableTabs(from: previous, missing: missing) { _ in
+            Issue.record("Already checked fronts, invalid IDs and new windows must bypass sibling recovery")
+            return 0
+        }
+        #expect(tabs.isEmpty)
+    }
+
+    @Test(arguments: [CGWindowID(0), 42])
+    func staleTabLeavesRemainingGapsForRediscovery(liveID: CGWindowID) {
+        let previous = [collapsedWindow(1, tabs: [1, 2, 3, 4])]
+        let tabs = WindowEnumerator.recoverableTabs(from: previous, missing: [2, 3, 4]) { tab in
+            #expect(tab.cgWindowID != 4)
+            return tab.cgWindowID == 2 ? 2 : liveID
+        }
+        #expect(tabs.map(\.cgWindowID) == [2])
+    }
+
     // MARK: - cgWindowBucket
 
     @Test("layer 0, opaque, large enough -> normal")
