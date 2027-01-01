@@ -39,7 +39,16 @@ final class AppCatalogCache {
     private var panelVisible = false
     /// The reveal timer holds a layout snapshot too. Keep this separate
     /// from visibility so priming never enables AX title updates.
-    var panelPrimed = false
+    var panelPrimed = false {
+        willSet {
+            // A window → app handoff primes another layout before the
+            // dismissal callback runs. Larger rasters can serve a smaller
+            // layout until idle, but the reverse would miss on every filter.
+            if newValue, !panelPrimed, let size = pendingIconSize, size.edge >= IconCache.sizing.edge {
+                updateIconSize(size)
+            }
+        }
+    }
     private var pendingRefresh = false
     private var pendingBumps: Set<pid_t> = []
     /// One re-scan per pid once a live resize settles, not one per resize event.
@@ -443,7 +452,9 @@ final class AppCatalogCache {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.iconWarmupScheduled = false
-                guard self.isRunning else { return }
+                // A settings import can end at its starting size. Leave
+                // evicted icons alone if no resize actually took effect.
+                guard self.isRunning, IconCache.needsSizeWarmup else { return }
                 if self.panelVisible {
                     // A scoped reveal can beat the scheduled warmup and bind
                     // only one app. Retry on dismissal with the latest size.

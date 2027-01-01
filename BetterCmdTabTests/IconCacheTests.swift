@@ -99,6 +99,65 @@ struct IconCacheTests {
         #expect(IconCache.sizing == list)
     }
 
+    @Test func handoffAppliesLargerLayoutBeforeTheNextReveal() throws {
+        let original = IconCache.sizing
+        defer {
+            IconCache.clear()
+            IconCache.resize(to: original)
+        }
+        let catalog = AppCatalogCache()
+        let app = NSRunningApplication.current
+        let row = SwitcherRow(app: app, window: nil, windowTitle: "", isMinimized: false)
+        IconCache.resize(to: .init(edge: 54, badges: false))
+        IconCache.prewarm(pids: [app.pid])
+        catalog.setPanelVisible(true)
+        catalog.updateIconSize(.full)
+        #expect(IconCache.sizing.edge == 54)
+        catalog.setPanelVisible(false)
+        catalog.panelPrimed = true
+        #expect(IconCache.sizing == .full)
+        weak var grid: NSImage?
+        try autoreleasepool {
+            grid = try #require(IconCache.icon(for: row))
+            #expect(grid?.representations.first?.pixelsWide == 256)
+        }
+        #expect(grid != nil)
+        #expect(IconCache.icon(for: row) === grid)
+    }
+
+    @Test func cancellingAResizeKeepsRunningAndLaunchableImages() throws {
+        let original = IconCache.sizing
+        defer {
+            IconCache.clear()
+            IconCache.resize(to: original)
+        }
+        let app = NSRunningApplication.current
+        let running = SwitcherRow(app: app, window: nil, windowTitle: "", isMinimized: false)
+        let launchable = SwitcherRow(launchable: InstalledApp(
+            name: "Test", bundleID: "test.invalid.list-icons.import", url: Bundle.main.bundleURL
+        ))
+        let list = IconCache.Sizing(edge: 54, badges: false)
+        IconCache.resize(to: .full)
+        IconCache.prewarm(pids: [app.pid])
+        let first = try #require(IconCache.icon(for: running))
+        let second = try #require(IconCache.icon(for: launchable))
+        IconCache.resize(to: list)
+        IconCache.resize(to: .full)
+        #expect(!IconCache.needsSizeWarmup)
+        #expect(IconCache.icon(for: running) === first)
+        #expect(IconCache.icon(for: launchable) === second)
+        IconCache.resize(to: list)
+        #expect(IconCache.icon(for: running, listIconSize: 27) === first)
+        #expect(IconCache.needsSizeWarmup)
+        IconCache.prewarm(pids: [app.pid])
+        let small = try #require(IconCache.icon(for: running, listIconSize: 27))
+        #expect(small.representations.first?.pixelsWide == 54)
+        IconCache.resize(to: .full)
+        IconCache.resize(to: list)
+        #expect(!IconCache.needsSizeWarmup)
+        #expect(IconCache.icon(for: running, listIconSize: 27) === small)
+    }
+
     @Test func togglingBadgesKeepsWarmNonBrowserIcons() throws {
         let original = IconCache.sizing
         defer {

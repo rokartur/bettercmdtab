@@ -14,7 +14,11 @@ enum IconCache {
     nonisolated private static let renderEdge = 256
     private static let maxBytesPerImage = renderEdge * renderEdge * 4
     private(set) static var sizing = Sizing.full
+    private static var cachedSizing = Sizing.full
+    private static var resizedSinceWarmup = false
     private static var displayScale: CGFloat = 2
+
+    static var needsSizeWarmup: Bool { sizing != cachedSizing || resizedSinceWarmup }
 
     struct Sizing: Equatable {
         static let full = Sizing(edge: renderEdge, badges: false)
@@ -96,27 +100,40 @@ enum IconCache {
 
     private static func discardMismatchedBrowsers() {
         withCachedBrowsers { key, image in
-            if image.size.width != CGFloat(sizing.browserIconEdge) { cache.removeObject(forKey: key) }
+            if image.size.width != CGFloat(cachedSizing.browserIconEdge) {
+                cache.removeObject(forKey: key)
+                resizedSinceWarmup = true
+            }
         }
     }
 
+    /// Config imports publish several settings in sequence. Remember the
+    /// target and leave the cache alone until a reveal or warmup needs it.
     static func resize(to size: Sizing) {
-        if size.edge == sizing.edge {
-            sizing = size
-            discardMismatchedBrowsers()
+        sizing = size
+    }
+
+    private static func applySizing() {
+        guard sizing != cachedSizing else { return }
+        let previous = cachedSizing
+        cachedSizing = sizing
+        resizedSinceWarmup = true
+        if sizing.edge != previous.edge { bundleCache.removeAllObjects() }
+        if sizing.edge <= previous.edge {
+            // Keep larger app images usable until prewarm replaces them in
+            // chunks. Only a new badge can need more pixels on a shrink.
+            if sizing.edge == previous.edge || sizing.badges { discardMismatchedBrowsers() }
             return
         }
-        bundleCache.removeAllObjects()
         // Refilling a cleared NSCache left 96-app lookups much slower
         // after a Grid → List change. Keep the limits on a fresh cache.
         let next: NSCache<NSNumber, NSImage> = iconCache(limit: cache.countLimit)
         withCachedBrowsers { key, image in
-            if image.size.width == CGFloat(size.browserIconEdge) {
+            if image.size.width == CGFloat(sizing.browserIconEdge) {
                 next.setObject(image, forKey: key, cost: cost(of: image))
             }
         }
         cache = next
-        sizing = size
     }
 
     /// `NSCache` rather than a hand-rolled LRU dict so the system can evict
@@ -181,6 +198,7 @@ enum IconCache {
     }
 
     private static func appIcon(for row: SwitcherRow, listIconSize: CGFloat? = nil) -> NSImage? {
+        applySizing()
         let largerEdge = sizing.largerEdge(for: listIconSize, scale: displayScale)
         if let pid = row.pid {
             let key = NSNumber(value: pid)
@@ -252,6 +270,7 @@ enum IconCache {
         bundleCache.removeAllObjects()
         largerIcons.removeAllObjects()
         browserIcons.removeAllObjects()
+        resizedSinceWarmup = false
         badgedCache.removeAllObjects()
     }
 
@@ -285,7 +304,7 @@ enum IconCache {
         badgedCache.removeAllObjects()
         // The user can turn badges on and back off in the same visible
         // session, so no change of size will drop those promoted sources.
-        if !sizing.badges, sizing.edge < renderEdge { discardMismatchedBrowsers() }
+        if !cachedSizing.badges, cachedSizing.edge < renderEdge { discardMismatchedBrowsers() }
     }
 
     /// Composite the source browser's app icon onto the favicon's bottom-right
@@ -433,6 +452,8 @@ enum IconCache {
     /// completion, where the freshest MRU order is known; already-cached pids
     /// are skipped, so a warm cache makes this a near-no-op.
     static func prewarm(pids: [pid_t]) {
+        applySizing()
+        resizedSinceWarmup = false
         // `pids` is the full live catalog (MRU-first), so it doubles as the
         // working-set size signal: keep the cache large enough to hold every
         // app the panel can show, or each reveal re-flattens the overflow.
@@ -448,10 +469,21 @@ enum IconCache {
         targets.reserveCapacity(min(pids.count, cache.countLimit))
         for pid in pids {
             if targets.count >= cache.countLimit { break }
-            if cache.object(forKey: NSNumber(value: pid)) == nil { targets.append(pid) }
+            if needsWarmup(NSNumber(value: pid)) { targets.append(pid) }
         }
         guard !targets.isEmpty else { return }
         warmChunk(targets, from: 0)
+    }
+
+    private static func needsWarmup(_ key: NSNumber) -> Bool {
+        guard let image = cache.object(forKey: key) else { return true }
+        guard sizing.edge < renderEdge, image.size.width > CGFloat(sizing.edge) else { return false }
+        // A tab can promote its icon between chunks while the session's
+        // new badge preference is still pending.
+        if browserIcons.object(forKey: key) === image {
+            return !sizing.badges && !Preferences.shared.showBrowserIconOnTabs
+        }
+        return true
     }
 
     /// Resize the running-app cache to the live catalog, clamped to
@@ -470,10 +502,11 @@ enum IconCache {
     /// prewarm runs its reveal ahead of the remaining flattens.
     private static func warmChunk(_ pids: [pid_t], from start: Int) {
         guard start < pids.count else { return }
+        applySizing()
         let end = min(start + prewarmChunkSize, pids.count)
         for i in start..<end {
             let key = NSNumber(value: pids[i])
-            guard cache.object(forKey: key) == nil,
+            guard needsWarmup(key),
                   let app = NSRunningApplication(processIdentifier: pids[i]) else { continue }
             cacheIcon(of: app, forKey: key)
         }
