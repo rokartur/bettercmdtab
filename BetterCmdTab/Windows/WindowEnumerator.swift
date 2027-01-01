@@ -313,12 +313,14 @@ enum WindowEnumerator {
         wid != 0 && expected.contains(wid) && !covered.contains(wid) && liveID() == wid
     }
 
-    // Only pay for live checks when the previous groups can replace the whole
-    // sweep. Stop at the first failure to leave time for token discovery.
-    static func recoverableTabs(from previous: [WindowInfo], missing: Set<CGWindowID>,
-                                liveID: (TabWindowRef) -> CGWindowID) -> ArraySlice<TabWindowRef> {
-        guard !missing.isEmpty else { return [] }
-        var remaining = missing
+    // A sweep can rediscover a memoized miss on the way to another window.
+    // Replace it only if the previous tabs account for *every* missing ID.
+    static func recoverableTabs(
+        from previous: [WindowInfo], expected: Set<CGWindowID>, covered: Set<CGWindowID>,
+        liveID: (TabWindowRef) -> CGWindowID
+    ) -> (tabs: [TabWindowRef], retryOnTimeout: Bool) {
+        var remaining = expected.subtracting(covered)
+        guard !remaining.isEmpty else { return ([], false) }
         var candidates: [TabWindowRef] = []
         for window in previous {
             // The caller already checked the front, which can be anywhere in tab-bar order.
@@ -328,11 +330,14 @@ enum WindowEnumerator {
                 candidates.append(tab)
                 if remaining.isEmpty {
                     if candidates.count > 1 { candidates.sort { $0.scanIndex < $1.scanIndex } }
-                    return candidates.prefix { liveID($0) == $0.cgWindowID }
+                    // A previously validated tab can close while another stalls.
+                    // On failure the sweep must recheck even the verified prefix.
+                    guard candidates.allSatisfy({ liveID($0) == $0.cgWindowID }) else { return ([], true) }
+                    return (candidates, false)
                 }
             }
         }
-        return []
+        return ([], false)
     }
 
     private static let tabIdentityAttributes = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
@@ -438,45 +443,35 @@ enum WindowEnumerator {
         }
         let preScanRefs = seenByElement
         var needBruteScan = hasGap()
-        let scanStart = needBruteScan ? ProcessInfo.processInfo.systemUptime : 0
-        let hasPreviousTabs = needBruteScan && previous.contains { !$0.tabWindows.isEmpty }
-        var validated: ArraySlice<TabWindowRef> = []
-        if hasPreviousTabs {
-            let missing = expectedCGWindowIDs.subtracting(seenByWid).subtracting(knownUncoverable)
-            // Spend at most one prefilter interval starting speculative reads,
-            // leaving the rest of the original sweep budget for discovery.
-            let validationDeadline = scanStart + TimeInterval(preFilterTimeout)
-            validated = recoverableTabs(from: previous, missing: missing) { tab in
+        var retryOnTimeout = false
+        if needBruteScan, previous.contains(where: { !$0.tabWindows.isEmpty }) {
+            let validationDeadline = ProcessInfo.processInfo.systemUptime + TimeInterval(preFilterTimeout)
+            let recovery = recoverableTabs(from: previous, expected: expectedCGWindowIDs, covered: seenByWid) { tab in
                 liveTabID(tab.ref, pid: pid, deadline: validationDeadline)
             }
-            if validated.count == missing.count {
-                for tab in validated { appendIfNew(tab.ref, verifiedID: tab.cgWindowID) }
+            retryOnTimeout = recovery.retryOnTimeout
+            if !recovery.tabs.isEmpty {
+                for tab in recovery.tabs { appendIfNew(tab.ref, verifiedID: tab.cgWindowID) }
                 needBruteScan = hasGap()
             }
         }
 
         var memoizable = expectedCGWindowIDs
         if needBruteScan {
-            let deadline = scanStart + bruteForceTimeBudget
+            // A failed validation must not shorten the normal discovery window.
+            let deadline = ProcessInfo.processInfo.systemUptime + bruteForceTimeBudget
             for axId in bruteForceIDs {
                 // Wasted-work bound: an unresolvable CG id keeps `isSubset` from
                 // ever completing, so cap the sweep by the time it actually costs.
                 if ProcessInfo.processInfo.systemUptime > deadline {
-                    // A timed-out rescan can miss both old and newly added
-                    // tabs. Keep only proven misses until discovery completes.
-                    if hasPreviousTabs { memoizable = knownUncoverable }
+                    // Retry once only after a complete set failed validation.
+                    // A missed tab is absent from the next snapshot, so the
+                    // next sweep cannot qualify for this exception again.
+                    if retryOnTimeout { memoizable = knownUncoverable }
                     Log.switcher.debug("brute AX scan: stopping at id \(axId) for pid \(pid) — \(bruteForceTimeBudget)s budget spent (\(seenByWid.count) found, CG hint not fully covered)")
                     break
                 }
                 guard let e = PrivateAPI.axElement(pid: pid, axId: axId) else { continue }
-                // A stale sibling's replacement may now have an earlier token.
-                // Keep discovery order, skipping AX reads only at a verified hit.
-                if let tab = validated.first, AXRef(element: e) == AXRef(element: tab.ref) {
-                    validated.removeFirst()
-                    appendIfNew(e, verifiedID: tab.cgWindowID)
-                    if validated.isEmpty && !hasGap() { break }
-                    continue
-                }
                 AXUIElementSetMessagingTimeout(e, Self.preFilterTimeout)
 
                 var elemPid: pid_t = 0
