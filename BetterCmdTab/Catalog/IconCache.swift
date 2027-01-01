@@ -21,9 +21,10 @@ enum IconCache {
         let edge: Int
         let badges: Bool
 
-        /// A 128 px favicon composite needs a larger browser badge than a List row.
-        func edge(for bundleID: String?, liveBadge: Bool = false) -> Int {
-            (badges || liveBadge) && BrowserTabs.Family.from(bundleID: bundleID) != nil ? renderEdge : edge
+        /// Keep browser sources at full size for badges. Index them in Grid
+        /// and Previews too so switching to List can reuse the same images.
+        func usesFullSizeBrowserIcon(for bundleID: String?, liveBadge: Bool = false) -> Bool {
+            (edge == renderEdge || badges || liveBadge) && BrowserTabs.Family.from(bundleID: bundleID) != nil
         }
 
         /// The row can hold an older layout snapshot or move to a denser
@@ -221,11 +222,12 @@ enum IconCache {
         // The views hold composites, so a weak browser image would disappear
         // between tabs and make every badge fetch and flatten the same icon.
         let liveBadge = largerEdge == renderEdge && !sizing.badges && Preferences.shared.showBrowserIconOnTabs
-        let edge = sizing.edge(for: bundleID, liveBadge: liveBadge)
+        let fullSizeBrowser = sizing.usesFullSizeBrowserIcon(for: bundleID, liveBadge: liveBadge)
+        let edge = fullSizeBrowser ? renderEdge : sizing.edge
         if let largerEdge, largerEdge > edge { return largerIcon(image, edge: largerEdge, key: key) }
         let flat = flattened(image, edge: edge) ?? image
         cache.setObject(flat, forKey: key, cost: cost(of: flat))
-        if edge > sizing.edge { browserIcons.setObject(flat, forKey: key) }
+        if fullSizeBrowser { browserIcons.setObject(flat, forKey: key) }
         return flat
     }
 

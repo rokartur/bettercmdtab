@@ -439,7 +439,14 @@ final class AppCatalogCache {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.iconWarmupScheduled = false
-                if self.isRunning { self.prewarmIcons(in: self.entries) }
+                guard self.isRunning else { return }
+                if self.panelVisible {
+                    // A scoped reveal can beat the scheduled warmup and bind
+                    // only one app. Retry on dismissal with the latest size.
+                    self.pendingIconSize = self.pendingIconSize ?? IconCache.sizing
+                    return
+                }
+                self.prewarmIcons(in: self.entries)
             }
         }
     }

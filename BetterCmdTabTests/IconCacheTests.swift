@@ -64,13 +64,21 @@ struct IconCacheTests {
     @Test func badgesOnlyNeedTheLargerSourceForSupportedBrowsers() {
         let list = IconCache.Sizing(edge: edge(), badges: false)
         let badged = IconCache.Sizing(edge: edge(), badges: true)
-        #expect(list.edge(for: "com.apple.Safari") == 54)
-        #expect(list.edge(for: "com.apple.Safari", liveBadge: true) == 256)
-        #expect(list.edge(for: "com.apple.iCal", liveBadge: true) == 54)
-        #expect(badged.edge(for: "com.apple.Safari") == 256)
-        #expect(badged.edge(for: "com.google.Chrome") == 256)
-        #expect(badged.edge(for: "com.apple.iCal") == 54)
-        #expect(badged.edge(for: nil) == 54)
+        #expect(!list.usesFullSizeBrowserIcon(for: "com.apple.Safari"))
+        #expect(list.usesFullSizeBrowserIcon(for: "com.apple.Safari", liveBadge: true))
+        #expect(!list.usesFullSizeBrowserIcon(for: "com.apple.iCal", liveBadge: true))
+        #expect(badged.usesFullSizeBrowserIcon(for: "com.apple.Safari"))
+        #expect(badged.usesFullSizeBrowserIcon(for: "com.google.Chrome"))
+        #expect(!badged.usesFullSizeBrowserIcon(for: "com.apple.iCal"))
+        #expect(!badged.usesFullSizeBrowserIcon(for: nil))
+    }
+
+    @Test func fullLayoutsAlsoIdentifyBrowserSourcesForALaterListReveal() {
+        let grid = IconCache.Sizing.full
+        #expect(grid.usesFullSizeBrowserIcon(for: "com.apple.Safari"))
+        #expect(grid.usesFullSizeBrowserIcon(for: "com.google.Chrome"))
+        #expect(!grid.usesFullSizeBrowserIcon(for: "com.apple.iCal"))
+        #expect(!grid.usesFullSizeBrowserIcon(for: nil))
     }
 
     @Test func launchableIconsAreReusedAtTheConfiguredSize() throws {
