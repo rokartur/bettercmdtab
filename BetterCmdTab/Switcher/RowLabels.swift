@@ -69,7 +69,10 @@ enum RowLabels {
         }
     }
 
-    static func labels(for rows: [SwitcherRow]) -> [String] {
+    static func labels(for rows: [SwitcherRow], enabled: Bool) -> [String] {
+        // Search indexes labels by row even with hints off. Keep the slots
+        // without reading app metadata or assigning letters.
+        guard enabled else { return Array(repeating: "", count: rows.count) }
         let hints = settings.withLock { $0 }
         return labels(
             forInputs: rows.map(input(for:)),
