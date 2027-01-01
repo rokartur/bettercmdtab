@@ -27,24 +27,21 @@ enum BrowserFaviconCache {
     struct LoadResult {
         let images: [String: DecodedIcon]
         let complete: Bool
-        // Safari may have a page mapping before its icon file is ready.
-        var retryableURLs = Set<String>()
     }
 
-    /// Keep a bounded set of exact inputs for one database read. A nil
-    /// value remembers a failed decode only for those same bytes.
+    /// Share successful decodes only for identical bytes in one database read.
     struct IconBatch {
         private static let maxKeyBytes = 64 * 1024
-        private var byData: [Data: DecodedIcon?] = [:]
+        private var byData: [Data: DecodedIcon] = [:]
         private var remainingBytes = 1024 * 1024
 
         mutating func icon(for data: Data, decode: () -> DecodedIcon?) -> DecodedIcon? {
             // Skip hashing inputs larger than a full-size RGBA bitmap.
             guard data.count <= Self.maxKeyBytes else { return decode() }
             if let icon = byData[data] { return icon }
-            let icon = decode()
+            guard let icon = decode() else { return nil }
             if byData.count < 128, data.count <= remainingBytes {
-                byData.updateValue(icon, forKey: data)
+                byData[data] = icon
                 remainingBytes -= data.count
             }
             return icon
@@ -85,20 +82,6 @@ enum BrowserFaviconCache {
         return cache
     }()
 
-    private final class FileRetry {
-        let after: TimeInterval
-        init(after: TimeInterval) { self.after = after }
-    }
-
-    // Separate from genuine database misses. Bound both the number of
-    // pending retries and the UTF-8 bytes of the URL keys.
-    private static let fileRetries: NSCache<NSString, FileRetry> = {
-        let cache = NSCache<NSString, FileRetry>()
-        cache.countLimit = 4096
-        cache.totalCostLimit = 1024 * 1024
-        return cache
-    }()
-
     static func normalizedURL(_ raw: String) -> String? {
         guard !raw.isEmpty else { return nil }
         if var components = URLComponents(string: raw) {
@@ -120,15 +103,10 @@ enum BrowserFaviconCache {
 
     /// Runs on the caller's background queue. All SQLite reads and image
     /// decoding finish before the caller performs its single UI refresh.
-    static func load(
-        _ requests: [Request],
-        home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) {
+    static func load(_ requests: [Request], home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         let unique = Array(Set(requests)).filter {
-            guard let key = key(bundleID: $0.bundleID, url: $0.url) as NSString? else { return false }
-            return images.object(forKey: key) == nil && misses.object(forKey: key) == nil
-                && (fileRetries.object(forKey: key)?.after ?? 0) <= now
+            guard let key = key(bundleID: $0.bundleID, url: $0.url) else { return false }
+            return images.object(forKey: key as NSString) == nil && misses.object(forKey: key as NSString) == nil
         }
         guard !unique.isEmpty else { return }
 
@@ -140,15 +118,6 @@ enum BrowserFaviconCache {
             case .safari:
                 let root = safariDirectory(bundleID: bundleID, home: home)
                 loaded = loadSafariResult(urls: requests.map(\.url), databaseURL: root.appendingPathComponent("favicons.db"), iconsURL: root.appendingPathComponent("favicons"))
-                // Retry a newly mapped file on the very next load. After a
-                // second failure, wait five seconds between attempts.
-                if loaded.complete {
-                    for url in loaded.retryableURLs {
-                        guard let key = key(bundleID: bundleID, url: url) else { continue }
-                        let after = fileRetries.object(forKey: key as NSString) == nil ? now : now + 5
-                        fileRetries.setObject(FileRetry(after: after), forKey: key as NSString, cost: key.utf8.count)
-                    }
-                }
             case .chromium, .arc, .dia:
                 guard let root = chromiumDirectory(bundleID: bundleID, home: home) else { continue }
                 loaded = loadChromiumResult(urls: requests.map(\.url), dataDirectory: root)
@@ -159,9 +128,8 @@ enum BrowserFaviconCache {
                 guard let normalized = normalizedURL(request.url),
                       let cacheKey = key(bundleID: bundleID, url: normalized) else { continue }
                 if let icon = loaded.images[normalized] {
-                    fileRetries.removeObject(forKey: cacheKey as NSString)
                     images.setObject(CachedImage(icon.image), forKey: cacheKey as NSString, cost: icon.cost)
-                } else if loaded.complete, !loaded.retryableURLs.contains(normalized) {
+                } else if loaded.complete {
                     misses.setObject(1, forKey: cacheKey as NSString)
                 }
             }
@@ -178,7 +146,6 @@ enum BrowserFaviconCache {
             defer { sqlite3_finalize(statement) }
             var result: [String: DecodedIcon] = [:]
             var batch = IconBatch()
-            var retryableURLs = Set<String>()
             var complete = true
             for url in normalized {
                 // Safari's favicon store strips trailing slashes from page
@@ -203,13 +170,9 @@ enum BrowserFaviconCache {
                 }
                 guard let uuid else { continue }
                 let digest = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
-                if let icon = batch.icon(at: iconsURL.appendingPathComponent(digest)) {
-                    result[url] = icon
-                } else {
-                    retryableURLs.insert(url)
-                }
+                result[url] = batch.icon(at: iconsURL.appendingPathComponent(digest))
             }
-            return LoadResult(images: result, complete: complete, retryableURLs: retryableURLs)
+            return LoadResult(images: result, complete: complete)
         } ?? LoadResult(images: [:], complete: false)
     }
 

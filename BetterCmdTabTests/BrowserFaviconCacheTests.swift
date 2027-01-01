@@ -115,8 +115,8 @@ struct BrowserFaviconCacheTests {
         #expect(next.images[other + "/"]?.image.size.width == 32)
     }
 
-    @Test("Missing and malformed Safari files recover without retrying unrelated page misses")
-    func safariFileRecovery() throws {
+    @Test("Complete Safari reads cache missing files, bad images and unmapped pages as misses")
+    func safariCachedMisses() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let bundleID = "com.apple.safari"
         let directory = root.appendingPathComponent("Library/Safari/Favicon Cache")
@@ -129,57 +129,21 @@ struct BrowserFaviconCacheTests {
             """)
         try FileManager.default.createDirectory(at: icons, withIntermediateDirectories: true)
         try Data([0]).write(to: safariIcon("two", in: icons))
-        let first = BrowserFaviconCache.loadSafariResult(urls: urls, databaseURL: db, iconsURL: icons)
-        #expect(first.complete)
-        #expect(first.retryableURLs == Set(urls.prefix(2)))
-
-        let requests = (urls + [urls[0] + "#fragment"]).map {
-            BrowserFaviconCache.Request(bundleID: bundleID, url: $0)
-        }
-        func image(_ index: Int) -> NSImage? {
-            BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: bundleID, url: urls[index]))
-        }
+        let requests = urls.map { BrowserFaviconCache.Request(bundleID: bundleID, url: $0) }
         BrowserFaviconCache.load(requests, home: root)
-        #expect(image(0) == nil)
-        #expect(image(1) == nil)
+
         try png(16).write(to: safariIcon("one", in: icons))
         try png(32).write(to: safariIcon("two", in: icons))
         try database(db, sql: "INSERT INTO page_url VALUES ('\(urls[2])', 'one')")
+        let fresh = BrowserFaviconCache.loadSafariResult(urls: urls, databaseURL: db, iconsURL: icons)
+        #expect(fresh.complete)
+        #expect(fresh.images.count == urls.count)
+
         BrowserFaviconCache.load(requests, home: root)
-        #expect(image(0)?.size.width == 16)
-        #expect(image(1)?.size.width == 32)
-        #expect(image(2) == nil)
-    }
-
-    @Test("Repeated Safari file failures back off per page and retry after the delay")
-    func safariFileBackoff() throws {
-        defer { try? FileManager.default.removeItem(at: root) }
-        let bundleID = "com.apple.safari"
-        let directory = root.appendingPathComponent("Library/Safari/Favicon Cache")
-        let icons = directory.appendingPathComponent("favicons")
-        let page = "https://example.test/\(root.lastPathComponent)"
-        let other = page + "/other"
-        try database(directory.appendingPathComponent("favicons.db"), sql: """
-            CREATE TABLE page_url (url TEXT PRIMARY KEY, uuid TEXT);
-            INSERT INTO page_url VALUES ('\(page)', 'one'), ('\(other)', 'one');
-            """)
-        try FileManager.default.createDirectory(at: icons, withIntermediateDirectories: true)
-        let file = safariIcon("one", in: icons)
-        let requests = [page, page + "#fragment"].map { BrowserFaviconCache.Request(bundleID: bundleID, url: $0) }
-        let both = requests + [BrowserFaviconCache.Request(bundleID: bundleID, url: other)]
-        func image(_ url: String) -> NSImage? {
-            BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: bundleID, url: url))
+        for url in urls {
+            let key = BrowserFaviconCache.key(bundleID: bundleID, url: url)
+            #expect(BrowserFaviconCache.image(forKey: key) == nil)
         }
-
-        BrowserFaviconCache.load(requests, home: root, now: 10)
-        try Data([0]).write(to: file)
-        BrowserFaviconCache.load(both, home: root, now: 11)
-        try png(16).write(to: file)
-        BrowserFaviconCache.load(both, home: root, now: 12)
-        #expect(image(page) == nil)
-        #expect(image(other)?.size.width == 16)
-        BrowserFaviconCache.load(requests, home: root, now: 16)
-        #expect(image(page)?.size.width == 16)
     }
 
     @Test("Safari reopens the same icon file within a batch")
@@ -203,14 +167,17 @@ struct BrowserFaviconCacheTests {
     }
 
     @Test("Oversized and overflow inputs skip storage while earlier exact matches still hit")
-    func decodeBatchLimits() {
+    func decodeBatchLimits() throws {
+        let bytes = try png(16)
+        let bitmap = try #require(NSBitmapImageRep(data: bytes)?.cgImage)
+        let icon = BrowserFaviconCache.DecodedIcon(bitmap)
         func attempts(_ payloads: [Data]) -> Int {
             var batch = BrowserFaviconCache.IconBatch()
             var count = 0
             for data in payloads {
                 _ = batch.icon(for: data) {
                     count += 1
-                    return nil
+                    return icon
                 }
             }
             return count
@@ -218,10 +185,20 @@ struct BrowserFaviconCacheTests {
 
         let oversized = Data(count: 64 * 1024 + 1)
         #expect(attempts([oversized, oversized]) == 2)
-        let large = (0...16).map { Data(repeating: UInt8($0), count: 64 * 1024) }
-        #expect(attempts(large + [large[0], large[16]]) == 18)
+        let large = (0...16).map { value in
+            var data = Data(count: 64 * 1024)
+            data[data.count - 1] = UInt8(value)
+            return data
+        }
+        let sameBytes = Data(count: 64 * 1024)
+        #expect(attempts(large + [sameBytes, large[16]]) == 18)
         let small = (0...128).map { Data([UInt8($0)]) }
         #expect(attempts(small + [small[0], small[128]]) == 130)
+
+        var batch = BrowserFaviconCache.IconBatch()
+        _ = batch.icon(for: bytes) { nil }
+        let retried = batch.icon(for: bytes) { icon }
+        #expect(retried?.image === icon.image)
     }
 
     @Test("A database locked during a write does not leave a cached miss")
