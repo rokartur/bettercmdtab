@@ -49,39 +49,131 @@ struct OverviewCardTests {
         #expect(!card.subviews.contains { $0 is NSStackView })
     }
 
-    @Test func hoverReusesControlsAndUpdatesTilingWhileVisible() throws {
+    // Exercise native button dispatch without ordering a window onto the user's screen.
+    private final class TestPanel: NSPanel {
+        var visibleForTest = true
+        override var isVisible: Bool { visibleForTest }
+    }
+
+    private func panel() -> TestPanel {
+        let panel = TestPanel(contentRect: CGRect(x: 0, y: 0, width: 650, height: 240),
+                              styleMask: .nonactivatingPanel, backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        return panel
+    }
+
+    private func card(_ id: CGWindowID, in panel: NSPanel, actions: OverviewActions) -> OverviewCard {
+        let card = OverviewCard(id: id, actions: actions)
+        let row = SwitcherRow(app: .current, window: nil, windowTitle: "Draft", isMinimized: false, cgWindowID: id)
+        card.configure(frame: frame.offsetBy(dx: id == 1 ? 0 : 320, dy: 0), row: row, prefix: "", canTile: true, image: nil)
+        panel.contentView?.addSubview(card)
+        return card
+    }
+
+    private func buttons(on card: OverviewCard) throws -> [NSButton] {
+        card.window?.contentView?.layoutSubtreeIfNeeded()
+        let bar = try #require(card.subviews.compactMap { $0 as? NSStackView }.first)
+        return bar.arrangedSubviews.compactMap { $0 as? NSButton }
+    }
+
+    @Test func retainedButtonCannotActOnTheNextHoveredWindow() throws {
+        let panel = panel()
+        defer { panel.close() }
         let actions = OverviewActions()
-        let first = OverviewCard(id: 1, actions: actions)
-        let second = OverviewCard(id: 2, actions: actions)
-        for card in [first, second] {
-            let row = SwitcherRow(app: .current, window: nil, windowTitle: "", isMinimized: false, cgWindowID: card.id)
-            card.configure(frame: frame, row: row, prefix: "", canTile: true, image: nil)
+        var closed: [CGWindowID] = []
+        actions.onAction = { action, card in
+            if action == .close { closed.append(card.id) }
         }
+        let first = card(1, in: panel, actions: actions)
+        let second = card(2, in: panel, actions: actions)
         actions.show(on: first)
-        let full = try #require(first.subviews.compactMap { $0 as? NSStackView }.first)
-        let close = try #require(full.arrangedSubviews.first as? NSButton)
-        #expect(full.arrangedSubviews.count == 7)
-        #expect(full.arrangedSubviews.allSatisfy { !($0.toolTip ?? "").isEmpty })
-        #expect(actions.actionTarget(for: close, pressedOn: first) === first)
+        let saved = try #require(buttons(on: first).first)
+        saved.performClick(nil)
+        #expect(closed == [1])
+
         actions.show(on: second)
         actions.hide(on: first)
-        #expect(actions.hoveredCard === second)
-        #expect(full.superview === second)
-        #expect(actions.actionTarget(for: close, pressedOn: first) == nil)
-        #expect(actions.actionTarget(for: close, pressedOn: second) === second)
+        let current = try #require(buttons(on: second).first)
+        #expect(current !== saved)
+        saved.performClick(nil)
+        _ = saved.accessibilityPerformPress()
+        #expect(closed == [1])
+        current.performClick(nil)
+        #expect(closed == [1, 2])
 
-        let row = SwitcherRow(app: .current, window: nil, windowTitle: "", isMinimized: false, cgWindowID: 2)
-        second.configure(frame: frame, row: row, prefix: "", canTile: false, image: nil)
-        let basic = try #require(second.subviews.compactMap { $0 as? NSStackView }.first)
-        #expect(basic.arrangedSubviews.count == 3)
-        #expect(full.superview == nil)
-        #expect(actions.actionTarget(for: close, pressedOn: second) == nil)
-        #expect(actions.hoveredCard === second)
-        actions.hide(on: second)
-        second.configure(frame: frame, row: row, prefix: "", canTile: true, image: nil)
+        actions.show(on: first)
+        #expect(try buttons(on: first).first === saved)
+        _ = saved.accessibilityPerformPress()
+        #expect(closed == [1, 2, 1])
+    }
+
+    @Test func hiddenDetachedAndDismissedControlsCannotAct() throws {
+        let panel = panel()
+        defer { panel.close() }
+        let actions = OverviewActions()
+        var count = 0
+        actions.onAction = { _, _ in count += 1 }
+        let first = card(1, in: panel, actions: actions)
+        actions.show(on: first)
+        let close = try #require(buttons(on: first).first)
+        actions.hide(on: first)
+        close.performClick(nil)
+        actions.show(on: first)
+        first.isHidden = true
+        close.performClick(nil)
+        first.isHidden = false
+        panel.visibleForTest = false
+        close.performClick(nil)
+        panel.visibleForTest = true
+        first.removeFromSuperview()
+        close.performClick(nil)
+        #expect(count == 0)
+
+        panel.contentView?.addSubview(first)
+        close.performClick(nil)
+        #expect(count == 1)
+        actions.stop()
         #expect(actions.hoveredCard == nil)
-        actions.show(on: second)
-        #expect(full.superview === second)
-        #expect(basic.superview == nil)
+        close.performClick(nil)
+        #expect(count == 1)
+    }
+
+    @Test func changedEligibilityAndReplacementRowsInvalidateRetainedButtons() throws {
+        let panel = panel()
+        defer { panel.close() }
+        let actions = OverviewActions()
+        var dispatched: [OverviewAction] = []
+        actions.onAction = { action, _ in dispatched.append(action) }
+        let first = card(1, in: panel, actions: actions)
+        actions.show(on: first)
+        let full = try buttons(on: first)
+        try #require(full.count == 7)
+        #expect(full.allSatisfy { !($0.toolTip ?? "").isEmpty })
+
+        let row = SwitcherRow(app: .current, window: nil, windowTitle: "Updated", isMinimized: false, cgWindowID: 1)
+        first.configure(frame: frame, row: row, prefix: "", canTile: false, image: nil)
+        let basic = try buttons(on: first)
+        try #require(basic.count == 3)
+        full[0].performClick(nil)
+        full[3].performClick(nil)
+        basic[0].performClick(nil)
+        #expect(dispatched == [.close])
+
+        let tab = BrowserTabRef(index: 2, parentTitle: "Draft", url: "", isActive: true)
+        let replacement = SwitcherRow(app: .current, window: nil, windowTitle: "Replacement", isMinimized: false, cgWindowID: 1, browserTab: tab)
+        first.configure(frame: frame, row: replacement, prefix: "", canTile: false, image: nil)
+        let current = try #require(buttons(on: first).first)
+        basic[0].performClick(nil)
+        #expect(dispatched == [.close])
+        current.performClick(nil)
+        #expect(dispatched == [.close, .close])
+
+        actions.hide(on: first)
+        first.configure(frame: frame, row: replacement, prefix: "", canTile: true, image: nil)
+        #expect(!first.subviews.contains { $0 is NSStackView })
+        actions.show(on: first)
+        let restored = try buttons(on: first)
+        try #require(restored.count == 7)
+        #expect(restored[0] !== full[0])
     }
 }

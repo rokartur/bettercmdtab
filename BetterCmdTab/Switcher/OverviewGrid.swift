@@ -55,6 +55,7 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     }
 
     func start() {
+        actions.onAction = { [weak self] action, card in self?.performAction(action, on: card) }
         panel.makeFirstResponder(search)
         inventory = currentInventory()
         // Observe the existing AX cache only while visible. Don't enumerate
@@ -65,6 +66,7 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     }
 
     func stop() {
+        actions.stop()
         timer?.invalidate()
         timer = nil
     }
@@ -144,10 +146,7 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
         }
         if !cards.elementsEqual(next, by: ===) {
             grid.subviews = next
-            for card in cards where card.superview == nil {
-                actions.hide(on: card)
-                if card.preview.image != nil { card.preview.image = nil }
-            }
+            for card in cards where card.superview == nil { card.didLeaveGrid() }
             cards = next
         }
         highlight()
@@ -156,14 +155,15 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     private func card(for id: CGWindowID) -> OverviewCard {
         if let card = cardsByID[id] { return card }
         let card = OverviewCard(id: id, actions: actions)
-        card.overview = self
         cardsByID[id] = card
         return card
     }
 
-    fileprivate func performAction(_ action: OverviewAction, on card: OverviewCard) {
+    private func performAction(_ action: OverviewAction, on card: OverviewCard) {
         // A refresh can move or remove the card while AppKit is tracking a click.
-        guard let index = cards.firstIndex(where: { $0 === card }) else { return }
+        guard card.superview === grid, card.window === panel, let row = panel.rows[card.id],
+              row.identity == card.identity, card.canTile == canTile(row),
+              let index = cards.firstIndex(where: { $0 === card }) else { return }
         stripFocused = false
         selected = index
         highlight()
@@ -259,18 +259,19 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     }
 }
 
-private enum OverviewAction: Int {
+enum OverviewAction: Int {
     case focus, close, minimize, quit, left, right, top, bottom
 }
 
 final class OverviewCard: NSView {
     let id: CGWindowID
     let preview = NSImageView()
-    fileprivate weak var overview: OverviewGrid?
+    private(set) var identity: SwitcherRow.Identity?
+    private(set) var canTile = false
     private let icon = NSImageView(frame: CGRect(x: 10, y: 8, width: 26, height: 26))
     private let label = NSTextField(labelWithString: "")
-    private(set) var canTile = false
     private let actions: OverviewActions
+    private var bar: NSStackView?
 
     init(id: CGWindowID, actions: OverviewActions) {
         self.id = id
@@ -307,50 +308,47 @@ final class OverviewCard: NSView {
         if preview.image !== image { preview.image = image }
         let alpha: CGFloat = row.isMinimized ? 0.5 : 1
         if preview.alphaValue != alpha { preview.alphaValue = alpha }
-        if resized || self.canTile != canTile {
+        let identity = row.identity
+        if self.identity != identity || self.canTile != canTile {
+            self.identity = identity
             self.canTile = canTile
-            if actions.hoveredCard === self { actions.show(on: self) }
+            bar?.removeFromSuperview()
+            bar = nil
+            if actions.hoveredCard === self { showActions() }
+        } else if resized, let bar {
+            position(bar)
         }
     }
 
     override func mouseEntered(with event: NSEvent) { actions.show(on: self) }
     override func mouseExited(with event: NSEvent) { actions.hide(on: self) }
-    override func mouseDown(with event: NSEvent) { overview?.performAction(.focus, on: self) }
-}
+    override func mouseDown(with event: NSEvent) { send(.focus, from: self) }
 
-/// Only one card can be hovered. Build each set of controls on demand and move it
-/// between cards so crossing a grid doesn't pay for seven new buttons per window.
-@MainActor
-final class OverviewActions: NSObject {
-    private lazy var standard = makeBar(canTile: false)
-    private lazy var tiling = makeBar(canTile: true)
-    private var current: NSStackView?
-
-    var hoveredCard: OverviewCard? {
-        guard let current, !current.isHidden else { return nil }
-        return current.superview as? OverviewCard
+    fileprivate func didLeaveGrid() {
+        actions.hide(on: self)
+        // Clearing the filter should not lay out every previously hovered bar.
+        bar?.removeFromSuperview()
+        if preview.image != nil { preview.image = nil }
     }
 
-    func show(on card: OverviewCard) {
-        let (actions, idealWidth) = card.canTile ? tiling : standard
-        let width = min(card.bounds.width - 16, idealWidth)
-        actions.frame = CGRect(x: (card.bounds.width - width) / 2, y: card.bounds.height - 36, width: width, height: 28)
-        if actions.superview !== card {
-            current?.removeFromSuperview()
-            card.addSubview(actions)
+    fileprivate func hideActions() { bar?.isHidden = true }
+
+    private func position(_ bar: NSStackView) {
+        let width = min(bounds.width - 16, bar.fittingSize.width)
+        bar.frame = CGRect(x: (bounds.width - width) / 2, y: bounds.height - 36, width: width, height: 28)
+    }
+
+    // An accessibility client may hold a button after hover moves. Keep its
+    // target fixed for its lifetime, even when another card has identical actions.
+    fileprivate func showActions() {
+        if let bar {
+            if bar.superview == nil { addSubview(bar) }
+            bar.isHidden = false
+            return
         }
-        actions.isHidden = false
-        current = actions
-    }
-
-    func hide(on card: OverviewCard) {
-        if hoveredCard === card { current?.isHidden = true }
-    }
-
-    private func makeBar(canTile: Bool) -> (NSStackView, CGFloat) {
-        let actions = NSStackView()
-        actions.orientation = .horizontal
-        actions.spacing = 2
+        let bar = NSStackView()
+        bar.orientation = .horizontal
+        bar.spacing = 2
         let buttons: [(OverviewAction, String, BetterShortcuts.Name)] = [
             (.close, "xmark", .panelClose), (.minimize, "minus", .panelMinimize), (.quit, "power", .panelQuit),
             (.left, "arrow.left", .windowTileLeft), (.right, "arrow.right", .windowTileRight),
@@ -361,7 +359,6 @@ final class OverviewActions: NSObject {
             // The image convenience initializer measures a normal-size button
             // before the stack measures it again at the actual control size.
             let button = NSButton(frame: .zero)
-            button.cell = OverviewButtonCell()
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleProportionallyDown
             button.image = image
@@ -371,31 +368,46 @@ final class OverviewActions: NSObject {
             button.tag = action.rawValue
             button.bezelStyle = .rounded
             button.controlSize = .small
-            actions.addArrangedSubview(button)
+            bar.addArrangedSubview(button)
         }
-        return (actions, actions.fittingSize.width)
-    }
-
-    func actionTarget(for button: NSButton, pressedOn source: OverviewCard?) -> OverviewCard? {
-        guard let card = hoveredCard, button.isDescendant(of: card), source == nil || source === card else { return nil }
-        return card
+        position(bar)
+        addSubview(bar)
+        self.bar = bar
     }
 
     @objc private func pressed(_ sender: NSButton) {
-        let source = (sender.cell as? OverviewButtonCell)?.pressedCard
-        guard let card = actionTarget(for: sender, pressedOn: source), let action = OverviewAction(rawValue: sender.tag) else { return }
-        card.overview?.performAction(action, on: card)
+        guard actions.hoveredCard === self, let bar, bar.superview === self,
+              sender.isDescendant(of: bar), let action = OverviewAction(rawValue: sender.tag) else { return }
+        send(action, from: sender)
+    }
+
+    private func send(_ action: OverviewAction, from view: NSView) {
+        guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty else { return }
+        actions.onAction?(action, self)
     }
 }
 
-/// AppKit can run a refresh during a press. If the bar moves between down
-/// and up, don't dispatch the release to a different window.
-private final class OverviewButtonCell: NSButtonCell {
-    private(set) var pressedCard: OverviewCard?
+@MainActor
+final class OverviewActions {
+    private(set) weak var hoveredCard: OverviewCard?
+    var onAction: ((OverviewAction, OverviewCard) -> Void)?
 
-    override func trackMouse(with event: NSEvent, in cellFrame: NSRect, of controlView: NSView, untilMouseUp flag: Bool) -> Bool {
-        pressedCard = (target as? OverviewActions)?.hoveredCard
-        defer { pressedCard = nil }
-        return super.trackMouse(with: event, in: cellFrame, of: controlView, untilMouseUp: flag)
+    func show(on card: OverviewCard) {
+        guard hoveredCard !== card, onAction != nil, card.superview != nil else { return }
+        hoveredCard?.hideActions()
+        hoveredCard = card
+        card.showActions()
+    }
+
+    func hide(on card: OverviewCard) {
+        guard hoveredCard === card else { return }
+        card.hideActions()
+        hoveredCard = nil
+    }
+
+    func stop() {
+        onAction = nil
+        hoveredCard?.hideActions()
+        hoveredCard = nil
     }
 }
