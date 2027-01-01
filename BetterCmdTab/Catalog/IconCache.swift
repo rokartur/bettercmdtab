@@ -48,24 +48,9 @@ enum IconCache {
         if let tab = row.browserTab,
            let key = BrowserFaviconCache.key(bundleID: row.bundleIdentifier, url: tab.url),
            let favicon = BrowserFaviconCache.image(forKey: key) {
-            guard Preferences.shared.showBrowserIconOnTabs else { return favicon }
-            let cacheKey = key as NSString
-            // Identity check against the live favicon: BrowserFaviconCache
-            // reloading a fresh favicon under the same key (site changed its
-            // icon, cache eviction + re-read) hands back a new object, which
-            // misses here and rebuilds the composite instead of serving the
-            // stale one. On a hit the browser icon is never resolved — no
-            // app-icon cache lookup, no wasted flatten.
-            if let hit = badgedCache.object(forKey: cacheKey), hit.source === favicon {
-                return hit.image
-            }
-            guard let browserIcon = appIcon(for: row) else { return favicon }
-            let composite = badged(favicon, browserIcon: browserIcon)
-            badgedCache.setObject(
-                BadgedIcon(source: favicon, image: composite),
-                forKey: cacheKey, cost: badgedBytesPerImage
-            )
-            return composite
+            guard Preferences.shared.showBrowserIconOnTabs,
+                  let browserIcon = appIcon(for: row) else { return favicon }
+            return badged(favicon, browserIcon: browserIcon)
         }
         return appIcon(for: row)
     }
@@ -117,25 +102,26 @@ enum IconCache {
         badgedCache.removeAllObjects()
     }
 
-    /// A composited favicon plus the favicon object it was built from, so a
-    /// hit can cheaply detect that `BrowserFaviconCache` swapped in a fresh
-    /// favicon (pointer compare) and rebuild instead of serving a stale badge.
+    /// Keep the favicon's identity valid for the entry's lifetime, but don't
+    /// pin flattened browser icons after the app cache evicts them.
     private final class BadgedIcon {
         let source: NSImage
+        weak var browserIcon: NSImage?
         let image: NSImage
-        init(source: NSImage, image: NSImage) {
+        init(source: NSImage, browserIcon: NSImage, image: NSImage) {
             self.source = source
+            self.browserIcon = browserIcon
             self.image = image
         }
     }
 
-    /// Favicons with the source browser's icon composited on (#131), keyed by
-    /// the same bundleID+url favicon key so each tab pays the draw once.
+    /// A database read shares one decoded favicon across all its page URLs.
+    /// Cache one composite per favicon and flattened browser icon.
     /// Count and cost limits agree (128 entries ≈ 8 MB) — a cost ceiling below
     /// the count limit would evict live composites on every reveal for users
     /// with more badged tab rows than the cost allows.
-    private static let badgedCache: NSCache<NSString, BadgedIcon> = {
-        let c = NSCache<NSString, BadgedIcon>()
+    private static let badgedCache: NSCache<NSNumber, BadgedIcon> = {
+        let c = NSCache<NSNumber, BadgedIcon>()
         c.countLimit = maxCapacity
         c.totalCostLimit = maxCapacity * badgedBytesPerImage
         return c
@@ -172,7 +158,16 @@ enum IconCache {
     private static let badgedRenderEdge = 128
     private static let badgedBytesPerImage = badgedRenderEdge * badgedRenderEdge * 4
 
-    private static func badged(_ favicon: NSImage, browserIcon: NSImage) -> NSImage {
+    static func badged(_ favicon: NSImage, browserIcon: NSImage) -> NSImage {
+        // Check both identities on a hit so a hash collision or reused
+        // browser icon address can only cause a redraw.
+        var hasher = Hasher()
+        hasher.combine(ObjectIdentifier(favicon))
+        hasher.combine(ObjectIdentifier(browserIcon))
+        let key = NSNumber(value: hasher.finalize())
+        if let hit = badgedCache.object(forKey: key), hit.source === favicon, hit.browserIcon === browserIcon {
+            return hit.image
+        }
         let pad = paddingFractions(of: browserIcon)
         let composite = renderBitmap(edge: badgedRenderEdge) { size in
             let edge = size.width
@@ -203,10 +198,14 @@ enum IconCache {
             )
         }
         guard let composite else { return favicon }
-        // The 256px raster stays as hi-DPI backing; the grid layout clamps
+        // The 128px raster stays as hi-DPI backing; the grid layout clamps
         // tab-row icons to `min(tileIconSize, image.size.width)`, so the
         // fixed point size keeps tab rows compact and uniform.
         composite.size = NSSize(width: badgedPointSize, height: badgedPointSize)
+        badgedCache.setObject(
+            BadgedIcon(source: favicon, browserIcon: browserIcon, image: composite),
+            forKey: key, cost: badgedBytesPerImage
+        )
         return composite
     }
 
