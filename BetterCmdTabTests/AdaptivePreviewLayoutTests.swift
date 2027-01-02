@@ -75,33 +75,12 @@ struct AdaptivePreviewLayoutTests {
 
 @Suite("Window thumbnail cache")
 struct WindowThumbnailCacheTests {
-    private func makeTestImage(filled: Bool) -> CGImage? {
-        let size = 32
-        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let ctx = CGContext(
-            data: nil,
-            width: size,
-            height: size,
-            bitsPerComponent: 8,
-            bytesPerRow: size * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo
-        ) else { return nil }
-        if filled {
-            ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0))
-            ctx.fill(CGRect(x: 4, y: 4, width: 8, height: 8))
-        }
-        return ctx.makeImage()
-    }
-
-    @Test func transparentCaptureIsVisuallyEmpty() throws {
-        let empty = try #require(makeTestImage(filled: false))
-        #expect(WindowThumbnailCache.isVisuallyEmpty(empty))
-    }
-
-    @Test func nonTransparentCaptureIsNotVisuallyEmpty() throws {
-        let visible = try #require(makeTestImage(filled: true))
-        #expect(!WindowThumbnailCache.isVisuallyEmpty(visible))
+    // Sizes measured on macOS 26.5: an off-stage window against the same window on stage.
+    @Test func onlyAStageStripTileIsRejected() {
+        let captured = CGSize(width: 700, height: 482)
+        #expect(WindowThumbnailCache.isStageStripTile(bounds: CGSize(width: 85, height: 111), captured: captured))
+        #expect(!WindowThumbnailCache.isStageStripTile(bounds: captured, captured: captured))
+        #expect(!WindowThumbnailCache.isStageStripTile(bounds: CGSize(width: 699.5, height: 481.5), captured: captured))
     }
 
     @Test func lruRetainsCachedFrameUntilReplaced() {

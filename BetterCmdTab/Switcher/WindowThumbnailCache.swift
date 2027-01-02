@@ -306,11 +306,7 @@ final class WindowThumbnailCache {
                     ? nil : captureCGS(wid: wid, pixelHeight: pixelHeight)
                 // Downscale off the serial queue so the next window's capture starts now.
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let result: CapturedCGImage? = window.flatMap { cg in
-                        let scaled = downscaled(cg, toPixelHeight: pixelHeight)
-                        return isVisuallyEmpty(scaled) ? nil : CapturedCGImage(image: scaled)
-                    }
-                    continuation.resume(returning: result)
+                    continuation.resume(returning: window.map { CapturedCGImage(image: downscaled($0, toPixelHeight: pixelHeight)) })
                 }
             }
         }
@@ -322,7 +318,8 @@ final class WindowThumbnailCache {
         // Without the grant the WindowServer can hand back a blank frame instead of nil.
         guard CGPreflightScreenCaptureAccess(),
               let nominal = PrivateAPI.captureWindowImage(wid, nominalResolution: true),
-              nominal.width > 1, nominal.height > 1 else { return nil }
+              nominal.width > 1, nominal.height > 1,
+              !isStageStripTile(wid, captured: nominal) else { return nil }
         // A point-size capture has a quarter of the Retina pixels, so the downscale
         // to the tile costs about 2 ms of CPU instead of 5 with no visible difference.
         // Only a window shorter than the tile needs the backing-resolution capture.
@@ -351,39 +348,19 @@ final class WindowThumbnailCache {
         return ctx.makeImage() ?? cg
     }
 
-    /// Returns true when every pixel in `cg` is completely transparent (alpha == 0).
-    /// Stage Manager off-stage windows can return non-nil, full-size transparent frames
-    /// from WindowServer; rejecting them preserves valid cached thumbnails and keeps the
-    /// app-icon placeholder visible when uncached.
-    nonisolated static func isVisuallyEmpty(_ cg: CGImage) -> Bool {
-        switch cg.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast:
-            return false
-        default:
-            break
-        }
-        let sampleSize = 16
-        var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
-        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        let drew = pixels.withUnsafeMutableBytes { buf -> Bool in
-            guard let ctx = CGContext(
-                data: buf.baseAddress,
-                width: sampleSize,
-                height: sampleSize,
-                bitsPerComponent: 8,
-                bytesPerRow: sampleSize * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: bitmapInfo
-            ) else { return false }
-            ctx.interpolationQuality = .low
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
-            return true
-        }
-        guard drew else { return false }
-        for idx in stride(from: 3, to: pixels.count, by: 4) where pixels[idx] != 0 {
-            return false
-        }
-        return true
+    /// Stage Manager captures an off-stage window as its small strip tile on an otherwise
+    /// transparent full-size frame. Only WindowServer's bounds tell: they are the tile's.
+    nonisolated private static func isStageStripTile(_ wid: CGWindowID, captured: CGImage) -> Bool {
+        guard WindowEnumerator.isStageManagerEnabled,
+              let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]])?.first,
+              let value = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: value) else { return false }
+        return isStageStripTile(bounds: bounds.size, captured: CGSize(width: captured.width, height: captured.height))
+    }
+
+    nonisolated static func isStageStripTile(bounds: CGSize, captured: CGSize) -> Bool {
+        // A point of slack for windows with fractional sizes.
+        bounds.width < captured.width - 1 || bounds.height < captured.height - 1
     }
 }
 
