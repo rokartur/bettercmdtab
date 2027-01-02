@@ -48,6 +48,140 @@ struct WindowEnumeratorTests {
         #expect(!WindowEnumerator.canRecover(42, expected: [42], covered: [], liveID: 43))
     }
 
+    private func collapsedWindow(_ front: CGWindowID, tabs: [CGWindowID], tokens: [CGWindowID: UInt32] = [:],
+                                 bar: [String] = []) -> WindowInfo {
+        let ref = AXUIElementCreateSystemWide()
+        let refs = tabs.map { wid in
+            TabWindowRef(ref: ref, title: String(wid), cgWindowID: wid, tokenID: tokens[wid] ?? wid)
+        }
+        return WindowInfo(ref: ref, cgWindowID: front, title: "", isMinimized: false,
+                          tabWindows: WindowEnumerator.orderTabWindows(refs, byTitles: bar))
+    }
+
+    @Test func recoveryRestoresDiscoveryOrderBeforeReadingTheCurrentBar() {
+        let window = collapsedWindow(1, tabs: [1, 7, 3], tokens: [7: 20, 3: 1518], bar: ["3", "1", "7"])
+        #expect(window.tabWindows.map(\.cgWindowID) == [3, 1, 7])
+        var requested: [UInt32] = []
+        let recovery = WindowEnumerator.recoverableTabs(from: [window], expected: [1, 3, 7], covered: [1]) { token in
+            requested.append(token)
+            return (AXUIElementCreateSystemWide(), token == 20 ? 7 : 3)
+        }
+        #expect(requested == [20, 1518])
+        #expect(recovery.tabs.map(\.cgWindowID) == [7, 3])
+        #expect(!recovery.retryOnTimeout)
+    }
+
+    @Test func scansResolveIndependentHandlesForTheSameToken() throws {
+        let window = collapsedWindow(1, tabs: [1, 2], tokens: [2: 1518])
+        // Inert handles stand in for two scans. No AX messages are sent.
+        let first = AXUIElementCreateApplication(300001)
+        let second = AXUIElementCreateApplication(300002)
+        for ref in [first, second] {
+            let recovery = WindowEnumerator.recoverableTabs(from: [window], expected: [1, 2], covered: [1]) { token in
+                #expect(token == 1518)
+                return (ref, 2)
+            }
+            let tab = try #require(recovery.tabs.first)
+            #expect(tab.ref === ref)
+            #expect(tab.ref !== window.tabWindows[1].ref)
+            #expect(tab.tokenID == 1518)
+        }
+    }
+
+    @Test func missingTokenRequiresFreshDiscovery() {
+        let window = collapsedWindow(1, tabs: [1, 2], tokens: [2: 0])
+        let recovery = WindowEnumerator.recoverableTabs(from: [window], expected: [1, 2], covered: [1]) { token in
+            #expect(token == 0)
+            return nil
+        }
+        #expect(recovery.tabs.isEmpty)
+        #expect(recovery.retryOnTimeout)
+    }
+
+    @Test func formerlyListedTabsNeedFreshDiscoveryOrder() {
+        let ref = AXUIElementCreateSystemWide()
+        let listed = TabWindowRef(ref: ref, title: "Listed", cgWindowID: 2)
+        let previous = WindowInfo(ref: ref, cgWindowID: 1, title: "", isMinimized: false, tabWindows: [listed])
+        let recovery = WindowEnumerator.recoverableTabs(from: [previous], expected: [1, 2], covered: [1]) { _ in
+            Issue.record("An AX list does not establish token order")
+            return nil
+        }
+        #expect(recovery.tabs.isEmpty)
+        #expect(!recovery.retryOnTimeout)
+    }
+
+    @Test func recoverOnlyMissingSiblingsAcrossGroups() {
+        // The front can be anywhere in tab-bar order. AX now lists tab 3,
+        // and tab 4 has closed. Neither needs a live lookup.
+        let previous = [collapsedWindow(1, tabs: [2, 1, 3, 4]), collapsedWindow(5, tabs: [5, 6])]
+        var checked: [CGWindowID] = []
+        let recovery = WindowEnumerator.recoverableTabs(
+            from: previous, expected: [1, 2, 3, 5, 6], covered: [1, 3, 5]
+        ) { token in
+            checked.append(token)
+            return (AXUIElementCreateSystemWide(), token)
+        }
+        #expect(checked == [2, 6])
+        #expect(recovery.tabs.map(\.cgWindowID) == [2, 6])
+    }
+
+    @Test(arguments: [Set<CGWindowID>(), [1], [0], [2, 7]])
+    func skipTabLookupsWhenTheyCannotReplaceTheSweep(missing: Set<CGWindowID>) {
+        let previous = [collapsedWindow(1, tabs: [0, 2, 1])]
+        let recovery = WindowEnumerator.recoverableTabs(from: previous, expected: missing, covered: []) { _ in
+            Issue.record("Already checked fronts, invalid IDs and new windows must bypass sibling recovery")
+            return nil
+        }
+        #expect(recovery.tabs.isEmpty)
+        #expect(!recovery.retryOnTimeout)
+    }
+
+    @Test func memoizedMissCanBeRediscoveredOnTheWayToAnotherTab() {
+        // A transient AX error hid tab 3 at token 20. The sweep still has to
+        // pass it to reach tab 2 at token 1518, even with 3 in the memo.
+        let expected: Set<CGWindowID> = [1, 2, 3]
+        let known = WindowEnumerator.uncoverableWids(expectedCGWindowIDs: expected, coveredWids: [1, 2])
+        #expect(WindowEnumerator.needsBruteScan(isRegularApp: true, expectedCGWindowIDs: expected,
+                                               coveredWids: [1], knownUncoverable: known))
+        let first = WindowEnumerator.recoverableTabs(
+            from: [collapsedWindow(1, tabs: [1, 2])], expected: expected, covered: [1]
+        ) { _ in
+            Issue.record("An incomplete group must leave discovery and its timeout memo alone")
+            return nil
+        }
+        #expect(first.tabs.isEmpty)
+        #expect(!first.retryOnTimeout)
+
+        let next = WindowEnumerator.recoverableTabs(
+            from: [collapsedWindow(1, tabs: [1, 3, 2], tokens: [3: 20, 2: 1518])], expected: expected, covered: [1]
+        ) { (AXUIElementCreateSystemWide(), $0 == 20 ? 3 : 2) }
+        #expect(next.tabs.map(\.cgWindowID) == [3, 2])
+    }
+
+    @Test(arguments: [CGWindowID(0), 42])
+    func failedValidationDiscardsThePrefixAndAllowsOnlyOneTimeoutRetry(liveID: CGWindowID) {
+        let expected: Set<CGWindowID> = [1, 2, 3, 4]
+        let first = WindowEnumerator.recoverableTabs(
+            from: [collapsedWindow(1, tabs: [1, 2, 3, 4])], expected: expected, covered: [1]
+        ) { token in
+            #expect(token != 4)
+            return (AXUIElementCreateSystemWide(), token == 2 ? 2 : liveID)
+        }
+        #expect(first.tabs.isEmpty)
+        #expect(first.retryOnTimeout)
+
+        // The fallback timed out after finding only tab 2. A second
+        // timeout must be memoized even though this is still a tab group.
+        let next = WindowEnumerator.recoverableTabs(
+            from: [collapsedWindow(1, tabs: [1, 2])], expected: expected, covered: [1]
+        ) { _ in
+            Issue.record("No second speculative validation")
+            return nil
+        }
+        #expect(next.tabs.isEmpty)
+        #expect(!next.retryOnTimeout)
+    }
+
     // MARK: - cgWindowBucket
 
     @Test("layer 0, opaque, large enough -> normal")

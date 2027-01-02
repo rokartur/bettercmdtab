@@ -11,12 +11,13 @@ struct CatalogFilterTests {
         hideModes: [String: HideWindowsMode] = [:],
         showMinimized: Bool = true,
         showHidden: Bool = true,
-        showWindowless: Bool = true
+        showWindowless: Bool = true,
+        spaceScope: SpaceScope = .allSpaces
     ) -> CatalogFilter.Config {
         CatalogFilter.Config(
             hideModes: hideModes, excludedTitleFragments: [:], pinned: [],
             showMinimized: showMinimized, showHidden: showHidden, showWindowless: showWindowless,
-            spaceScope: .allSpaces, sortOrder: .mru, sinkHiddenApps: true,
+            spaceScope: spaceScope, sortOrder: .mru, sinkHiddenApps: true,
             sinkMinimizedWindows: true)
     }
 
@@ -266,12 +267,68 @@ struct CatalogFilterTests {
                                           config(showMinimized: false)))
     }
 
-    // MARK: - filterToAllowedSpaces (cached-wid path) + degrade
+    // MARK: - Space resolution
 
-    /// A window-bearing row for the current process carrying an explicit wid; `window` can be nil.
-    private func spaceRow(_ wid: CGWindowID, minimized: Bool = false, tabSibling: Bool = false) -> SwitcherRow {
-        SwitcherRow(app: .current, window: nil, windowTitle: "", isMinimized: minimized, cgWindowID: wid, isTabSibling: tabSibling)
+    private final class GrokBot: NSRunningApplication, @unchecked Sendable {
+        override var processIdentifier: pid_t { .max }
+        override var bundleIdentifier: String? { "com.anysphere.sand" }
     }
+
+    private func spaceRow(
+        _ wid: CGWindowID, app: NSRunningApplication = .current, title: String = "",
+        minimized: Bool = false, tabSibling: Bool = false
+    ) -> SwitcherRow {
+        SwitcherRow(app: app, window: nil, windowTitle: title, isMinimized: minimized, cgWindowID: wid, isTabSibling: tabSibling)
+    }
+
+    @Test("All Spaces skips titled windows, minimized windows and expanded background tabs")
+    func skipsNonPhantoms() {
+        let rows = [
+            spaceRow(10, title: "Document"), spaceRow(20, title: "Notes"),
+            spaceRow(30, minimized: true), spaceRow(40, tabSibling: true), spaceRow(0)
+        ]
+        #expect(!CatalogFilter.needsSpaceResolution(rows, config()))
+    }
+
+    @Test("A blank window needs a distinct window of its own app to be a phantom")
+    func phantomNeedsSameAppSibling() {
+        let blank = spaceRow(10)
+        let other = GrokBot()
+        let unrelated = [spaceRow(20, app: other, title: "Main"), spaceRow(30, app: other, title: "Notes")]
+        #expect(!CatalogFilter.needsSpaceResolution([blank], config()))
+        #expect(!CatalogFilter.needsSpaceResolution([blank, spaceRow(0)], config()))
+        #expect(!CatalogFilter.needsSpaceResolution([blank, spaceRow(20, app: other)], config()))
+        #expect(!CatalogFilter.needsSpaceResolution([blank, blank, spaceRow(10, title: "Same window")], config()))
+        #expect(!CatalogFilter.needsSpaceResolution([blank] + unrelated, config()))
+
+        let paired = unrelated + [spaceRow(40, app: other)]
+        #expect(CatalogFilter.needsSpaceResolution([blank] + paired, config()))
+        #expect(CatalogFilter.needsSpaceResolution(paired + [blank], config()))
+    }
+
+    @Test("Any distinct sibling can occupy a Space, even if it cannot be a phantom")
+    func resolvesPossiblePhantoms() {
+        let blank = spaceRow(10)
+        #expect(CatalogFilter.needsSpaceResolution([spaceRow(20, title: "Main"), blank], config()))
+        #expect(CatalogFilter.needsSpaceResolution([blank, spaceRow(20, minimized: true)], config()))
+        #expect(CatalogFilter.needsSpaceResolution([blank, spaceRow(20, tabSibling: true)], config()))
+        #expect(CatalogFilter.needsSpaceResolution([blank, spaceRow(20)], config()))
+    }
+
+    @Test("Only Grok Bot's overlay titles require a Space check", arguments: ["Sand", "Grok Bot Point and Chat"])
+    func resolvesGrokOverlays(_ title: String) {
+        let grok = GrokBot()
+        let rows = [spaceRow(10, app: grok, title: title), spaceRow(20, app: grok, title: "Grok Bot")]
+        #expect(CatalogFilter.needsSpaceResolution(rows, config()))
+        #expect(!CatalogFilter.needsSpaceResolution([spaceRow(10, title: title), spaceRow(20, title: "Main")], config()))
+    }
+
+    @Test("Narrowed scopes resolve even a lone titled window", arguments: [SpaceScope.currentSpace, .visibleSpaces])
+    func resolvesNarrowedScopes(_ scope: SpaceScope) {
+        #expect(CatalogFilter.needsSpaceResolution([spaceRow(10, title: "Main")], config(spaceScope: scope)))
+    }
+
+    // MARK: - filterToAllowedSpaces (cached-wid path) + degrade
 
     private func resolution(
         spaceByWindow: [CGWindowID: UInt64],

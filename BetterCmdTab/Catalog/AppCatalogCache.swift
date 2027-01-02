@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import Combine
 import os
 
 /// File-scope mirror of the panel-visible state. The AX observer callback is a C
@@ -37,6 +38,18 @@ final class AppCatalogCache {
     /// Whether the switcher panel is on screen. Title-change notifications are
     /// only acted on while this is true. Set via `setPanelVisible`.
     private var panelVisible = false
+    /// The reveal timer holds a layout snapshot too. Keep this separate
+    /// from visibility so priming never enables AX title updates.
+    var panelPrimed = false {
+        willSet {
+            // A window → app handoff primes another layout before the
+            // dismissal callback runs. Larger rasters can serve a smaller
+            // layout until idle, but the reverse would miss on every filter.
+            if newValue, !panelPrimed, let size = pendingIconSize, size.edge >= IconCache.sizing.edge {
+                updateIconSize(size)
+            }
+        }
+    }
     private var pendingRefresh = false
     private var pendingBumps: Set<pid_t> = []
     /// One re-scan per pid once a live resize settles, not one per resize event.
@@ -70,6 +83,9 @@ final class AppCatalogCache {
     private var pidCoverage: [pid_t: (expected: Set<CGWindowID>, uncoverable: Set<CGWindowID>)] = [:]
     private var busyRescans = BusyRescanSchedule()
     private weak var mru: MRUTracker?
+    private var iconSizing: AnyCancellable?
+    private var pendingIconSize: IconCache.Sizing?
+    private var iconWarmupScheduled = false
     private var observers: [NSObjectProtocol] = []
     private var unlockObserver: NSObjectProtocol?
     private var axObservers: [pid_t: AXObserver] = [:]
@@ -120,6 +136,7 @@ final class AppCatalogCache {
         isRunning = true
         lifecycleGeneration &+= 1
         self.mru = mru
+        iconSizing = IconCache.observeSizing { [weak self] size in self?.updateIconSize(size) }
         installWorkspaceObservers()
         installAXObserversForAllApps()
         scheduleFullRefresh()
@@ -132,7 +149,10 @@ final class AppCatalogCache {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        iconSizing = nil
+        pendingIconSize = nil
         lifecycleGeneration &+= 1
+        panelPrimed = false
         panelVisible = false
         axCatalogPanelVisible.withLock { $0 = false }
 
@@ -176,6 +196,12 @@ final class AppCatalogCache {
         // `handleAXNotification` / `kAXTitleChangedNotification`).
         panelVisible = visible
         axCatalogPanelVisible.withLock { $0 = visible }
+        if !visible, pendingIconSize != nil {
+            // Commit still has to hide the panel. Leave cache work until after it does.
+            DispatchQueue.main.async { [weak self] in
+                if let size = self?.pendingIconSize { self?.updateIconSize(size) }
+            }
+        }
     }
 
     /// Re-scans the apps whose titles changed since the last call, so an opening
@@ -387,7 +413,10 @@ final class AppCatalogCache {
                 where fresh[pid] == nil && (self.pidWriteGeneration[pid] ?? 0) <= gen {
                     self.entries.removeValue(forKey: pid)
                 }
-                for pid in Set(fresh.keys).union(busyPids) { self.noteScan(pid: pid, isBusy: busyPids.contains(pid)) }
+                // A newer bump already noted its own result for the pids it wrote.
+                for pid in Set(fresh.keys).union(busyPids) where (self.pidWriteGeneration[pid] ?? 0) <= gen {
+                    self.noteScan(pid: pid, isBusy: busyPids.contains(pid))
+                }
                 self.hasCompletedFullScan = true
                 // Drop coverage memos for pids the merged cache no longer lists
                 // (terminated apps a missed observer teardown left behind); the
@@ -403,24 +432,56 @@ final class AppCatalogCache {
                     self.entries[$0.key] != nil || self.pidBumpInFlight.contains($0.key)
                 }
                 self.pendingRefresh = false
-                // Warm the most-recently-used app icons off the show path so the
-                // first reveal doesn't flatten them synchronously on main (see
-                // IconCache.prewarm). MRU order first so the apps most likely to
-                // top the panel warm first. Skip while the panel is up: its
-                // visible rows are already cached, so this would only flatten
-                // off-screen apps and compete with the live session.
-                if !self.panelVisible {
-                    let mruOrder = self.mru?.order ?? []
-                    let inMru = Set(mruOrder)
-                    let ordered = mruOrder.filter { fresh.keys.contains($0) }
-                        + fresh.keys.filter { !inMru.contains($0) }
-                    IconCache.prewarm(pids: ordered)
-                }
+                self.prewarmIcons(in: fresh)
                 let pending = self.pendingOneShotCompletions
                 self.pendingOneShotCompletions.removeAll()
                 for cb in pending { cb() }
             }
         }
+    }
+
+    func updateIconSize(_ size: IconCache.Sizing) {
+        // Keep the session's warm rasters until commit or cancellation.
+        // A denser display can still request larger icons for visible rows.
+        if panelPrimed || panelVisible {
+            pendingIconSize = size
+            return
+        }
+        let current = IconCache.sizing
+        guard size != current || pendingIconSize != nil else { return }
+        pendingIconSize = nil
+        if size != current { IconCache.resize(to: size) }
+        // Wait for the default mode so dragging the size slider doesn't
+        // flatten the whole catalog at every tick of the tracking loop.
+        guard !entries.isEmpty, !iconWarmupScheduled else { return }
+        iconWarmupScheduled = true
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.iconWarmupScheduled = false
+                // A settings import can end at its starting size. Leave
+                // evicted icons alone if no resize actually took effect.
+                guard self.isRunning, IconCache.needsSizeWarmup else { return }
+                if self.panelVisible {
+                    // A scoped reveal can beat the scheduled warmup and bind
+                    // only one app. Retry on dismissal with the latest size.
+                    self.pendingIconSize = self.pendingIconSize ?? IconCache.sizing
+                    return
+                }
+                self.prewarmIcons(in: self.entries)
+            }
+        }
+    }
+
+    /// Warm in MRU order after a scan or icon size change. Reuse the live
+    /// catalog so a display or layout change never requires a new AX scan.
+    private func prewarmIcons(in entries: [pid_t: AppCacheEntry]) {
+        guard !panelVisible else { return }
+        let mruOrder = mru?.order ?? []
+        let inMru = Set(mruOrder)
+        let ordered = mruOrder.filter { entries.keys.contains($0) }
+            + entries.keys.filter { !inMru.contains($0) }
+        IconCache.prewarm(pids: ordered)
     }
 
     nonisolated private static func computeEntries(previous: [pid_t: AppCacheEntry]) -> (entries: [pid_t: AppCacheEntry], busyPids: Set<pid_t>) {
@@ -843,8 +904,8 @@ final class AppCatalogCache {
                     let pid = planSnapshot[index].pid
                     let scan = scanBuffer[index]
                     self.pidBumpInFlight.remove(pid)
-                    self.noteScan(pid: pid, isBusy: scan.isBusy)
                     if let app = appsSnapshot[pid], (self.pidWriteGeneration[pid] ?? 0) <= gen {
+                        self.noteScan(pid: pid, isBusy: scan.isBusy)
                         self.pidWriteGeneration[pid] = gen
                         if planSnapshot[index].isRegular {
                             self.entries[pid] = AppCacheEntry(app: app, windows: scan.windows, isRegular: true)

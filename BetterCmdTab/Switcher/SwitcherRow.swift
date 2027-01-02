@@ -288,9 +288,13 @@ struct SwitcherRow {
         )
     }
 
+    /// Native siblings already carry ordered titles and window references for
+    /// drill-in. In-content `AXTabs` still need their titles and positions read.
+    var hasNativeTabGroup: Bool { tabWindows.count > 1 }
+
     /// True when this row has a tab group worth peeking with `\` — either native
     /// window-tab siblings or an in-content `AXTabs` group.
-    var hasTabs: Bool { tabWindows.count > 1 || tabs.count > 1 }
+    var hasTabs: Bool { hasNativeTabGroup || tabs.count > 1 }
 
     /// The backing running application, or `nil` for a launchable/recent/Handoff row.
     var app: NSRunningApplication? {

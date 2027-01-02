@@ -14,6 +14,18 @@ struct BusyAppScanTests {
         #expect(WindowEnumerator.windowsKeptWhileBusy([window(1)], expected: []).isEmpty)
     }
 
+    @Test func dropsTabsClosedSinceTheLastScan() {
+        func tab(_ id: CGWindowID) -> TabWindowRef {
+            TabWindowRef(ref: AXUIElementCreateSystemWide(), title: "t\(id)", cgWindowID: id, tokenID: .max)
+        }
+        var front = window(1)
+        front.tabWindows = [tab(1), tab(2), tab(3)]
+        let twoLeft = WindowEnumerator.windowsKeptWhileBusy([front], expected: [1, 3])
+        let oneLeft = WindowEnumerator.windowsKeptWhileBusy([front], expected: [1])
+        #expect(twoLeft.first?.tabWindows.map(\.cgWindowID) == [1, 3])
+        #expect(oneLeft.first?.tabWindows.isEmpty == true)
+    }
+
     @Test func rescansBackOffThenStop() {
         var schedule = BusyRescanSchedule()
         for delay in BusyRescanSchedule.delays {
