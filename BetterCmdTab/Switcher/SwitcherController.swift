@@ -4140,10 +4140,14 @@ final class SwitcherController: SwitcherViewDelegate {
                     let isOwnPanel = pid == getpid() && (Int(wid) == self.panel.windowNumber || self.mirrors.contains { $0.panel.windowNumber == Int(wid) })
                     if mayBump, !isOwnPanel {
                         self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: isFrontmost, isStandard: focused.isStandard)
-                        if isFrontmost, wid != 0, self.effective.layoutMode == .windowPreview, WindowEnumerator.isStageManagerEnabled {
+                        // `effective` and `currentMetrics` still describe the last reveal here.
+                        if isFrontmost, wid != 0, WindowEnumerator.isStageManagerEnabled,
+                           Preferences.shared.switcherLayoutMode == .windowPreview {
+                            let scale = SwitcherMetrics.scale(forPercent: Preferences.shared.panelScalePercent)
+                            let metrics = SwitcherMetrics.forScale(scale, layoutMode: .windowPreview)
                             WindowThumbnailCache.shared.scheduleWarmCapture(
                                 wid: wid,
-                                pixelHeight: self.currentMetrics.previewThumbHeight * self.panel.backingScaleFactor
+                                pixelHeight: metrics.previewThumbHeight * self.panel.backingScaleFactor
                             )
                         }
                     }
