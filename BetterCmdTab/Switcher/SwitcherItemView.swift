@@ -253,7 +253,7 @@ final class SwitcherItemView: NSView, SwitcherItemViewProtocol {
                 titleLabel.stringValue = row.titleSlot(showAppNames: showAppNames)
             }
         }
-        imageView.image = isDialog ? SystemSettingsIcon.image : IconCache.icon(for: row)
+        imageView.image = isDialog ? SystemSettingsIcon.image : IconCache.icon(for: row, listIconSize: metrics.iconSize)
         // A Handoff app has no window here yet, so its icon is dimmed.
         imageView.alphaValue = row.handoff == nil ? 1 : 0.75
         applyHandoffAccessibility(row)

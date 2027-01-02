@@ -1152,9 +1152,11 @@ final class SwitcherController: SwitcherViewDelegate {
             // No empty-list bail: with every app filtered out (e.g. a lone
             // windowless Finder under its when-no-windows exception, #112)
             // the panel still reveals into the #31 empty state.
-            // Anchor on the global sort: this path never resolves per-shortcut
-            // options, so `effective` is a stale snapshot here (#88).
-            startPrimed(delta: delta, sort: Preferences.shared.sortOrder)
+            // Gestures use the globals. A layout change since the last
+            // dismissal may already have warmed a different set of icons.
+            effective = .defaults
+            syncTypeToSearchEnabled()
+            startPrimed(delta: delta, sort: effective.sortOrder)
             primedByHeldChord = false
             switchSessionKind = .none
             phase = .primed
@@ -2203,6 +2205,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     cache.retryFailedAXObservers()
                 }
             }
+            cache.panelPrimed = newValue.isPrimed
             hotkey.setSwitching(newValue.isSwitching)
             // Mirror the *visible* edge separately: the tap gates the in-panel
             // action keys + letter-jump on this so a panel-less `.primed` never
