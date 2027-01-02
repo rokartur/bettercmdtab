@@ -16,27 +16,72 @@ enum FuzzyMatch {
     /// Same test as `matches`, but with every string already `fold`-ed by the
     /// caller. The search hot path folds each row's fields once when the row
     /// set changes and reuses them across keystrokes, instead of re-folding all
-    /// rows on every character typed.
+    /// rows on every character typed. For a batch, use `prepareQuery` once.
     static func matchesFolded(foldedQuery: String, foldedAppName: String, foldedWindowTitle: String) -> Bool {
         let q = foldedQuery.filter { !$0.isWhitespace }
         guard !q.isEmpty else { return true }
         return isSubsequence(q, of: foldedAppName) || isSubsequence(q, of: foldedWindowTitle)
     }
 
+    /// Reused across running rows, launcher candidates and ranking.
+    struct PreparedQuery {
+        // Whitespace alone is still an active search for the launcher.
+        let hasInput: Bool
+        fileprivate let text: String
+        fileprivate let characters: [Character]
+        fileprivate let asciiBytes: [UInt8]?
+
+        // Inlining this into the launcher loop roughly tripled CPU time for
+        // a missing query over 400 apps in an optimized build.
+        @inline(never) func matches(folded field: String) -> Bool {
+            if let asciiBytes, field.isContiguousUTF8 {
+                var field = field
+                let match = field.withUTF8 { bytes -> Bool? in
+                    guard bytes.count >= asciiBytes.count else { return false }
+                    // Any high bit requires Character comparison. CRLF is the
+                    // only ASCII cluster spanning two bytes, and the query
+                    // has no whitespace that could match either byte.
+                    guard bytes.reduce(0, |) < 0x80 else { return nil }
+                    return isSubsequence(asciiBytes, of: bytes)
+                }
+                if let match { return match }
+            }
+            return isSubsequence(characters, of: field)
+        }
+
+        /// Match either cached field independently, preserving catalog order.
+        func matchingIndices(in fields: [(app: String, title: String)]) -> [Int] {
+            guard !text.isEmpty else { return Array(fields.indices) }
+            var matched: [Int] = []
+            matched.reserveCapacity(fields.count)
+            for i in fields.indices where matches(folded: fields[i].app) || matches(folded: fields[i].title) {
+                matched.append(i)
+            }
+            return matched
+        }
+    }
+
+    static func prepareQuery(_ foldedQuery: String) -> PreparedQuery {
+        let q = foldedQuery.filter { !$0.isWhitespace }
+        let chars = Array(q)
+        // Exactly one UTF-8 byte per Character implies an ASCII query.
+        return PreparedQuery(hasInput: !foldedQuery.isEmpty, text: q, characters: chars,
+                             asciiBytes: q.utf8.count == chars.count ? Array(q.utf8) : nil)
+    }
+
     static func fold(_ s: String) -> String {
         s.folding(options: .diacriticInsensitive, locale: nil).lowercased()
     }
 
-    /// Whether `needle`'s characters appear in order within `haystack`.
-    private static func isSubsequence(_ needle: String, of haystack: String) -> Bool {
-        guard !needle.isEmpty else { return true }
+    /// Whether `needle`'s elements appear in order within `haystack`.
+    private static func isSubsequence<T: Equatable>(_ needle: some Sequence<T>, of haystack: some Sequence<T>) -> Bool {
         var iterator = needle.makeIterator()
-        var current = iterator.next()
+        guard var current = iterator.next() else { return true }
         for ch in haystack where ch == current {
-            current = iterator.next()
-            if current == nil { return true }
+            guard let next = iterator.next() else { return true }
+            current = next
         }
-        return current == nil
+        return false
     }
 
     // MARK: - Ranking
@@ -67,20 +112,11 @@ enum FuzzyMatch {
                     foldedAppName: foldedAppName, foldedWindowTitle: foldedWindowTitle)
     }
 
-    /// A folded query stripped of whitespace, plus its characters as an array —
-    /// the per-keystroke-invariant inputs `scoreFolded` needs. Build once before
-    /// scoring a row set so the strip + `Array` allocation isn't repeated per row.
-    typealias PreparedQuery = (q: String, qChars: [Character])
-
-    static func prepareQuery(_ foldedQuery: String) -> PreparedQuery {
-        let q = foldedQuery.filter { !$0.isWhitespace }
-        return (q, Array(q))
-    }
-
     /// Hot-path ranking: scores one row against a query already prepared with
     /// `prepareQuery`, avoiding the per-row whitespace-strip + `Array` allocation.
     static func scoreFolded(preparedQuery: PreparedQuery, foldedAppName: String, foldedWindowTitle: String) -> Int? {
-        let (q, qChars) = preparedQuery
+        let q = preparedQuery.text
+        let qChars = preparedQuery.characters
         guard !q.isEmpty else { return 0 }
         let app = fieldScore(q, qChars, in: foldedAppName,
                              prefixBase: appPrefixBase, wordSubstrBase: appWordSubstrBase,

@@ -6444,14 +6444,13 @@ final class SwitcherController: SwitcherViewDelegate {
     nonisolated static func searchTail(
         closed: [SwitcherRow],
         handoff: SwitcherRow?,
-        foldedQuery: String,
         preparedQuery: FuzzyMatch.PreparedQuery,
         rankBest: Bool
     ) -> [SwitcherRow] {
         var tail = closed
         if let handoff,
-           FuzzyMatch.matchesFolded(foldedQuery: foldedQuery, foldedAppName: FuzzyMatch.fold(handoff.appName),
-                                    foldedWindowTitle: FuzzyMatch.fold(handoff.windowTitle)) {
+           preparedQuery.matches(folded: FuzzyMatch.fold(handoff.appName)) ||
+           preparedQuery.matches(folded: FuzzyMatch.fold(handoff.windowTitle)) {
             tail.append(handoff)
         }
         guard rankBest else { return tail }
@@ -6527,10 +6526,9 @@ final class SwitcherController: SwitcherViewDelegate {
             let foldedQuery = FuzzyMatch.fold(searchQuery)
             // Rank matches best-first (Rank search toggle) instead of catalog order.
             let rankBest = Preferences.shared.fuzzySearchRankBestMatchFirst
-            // Strip + arrayize the query once per refresh (it's identical for
-            // every row) so scoring a whole row set doesn't re-allocate per row.
+            // Strip + arrayize the query once for both filtering and ranking.
             let preparedQuery = FuzzyMatch.prepareQuery(foldedQuery)
-            var matched: [Int] = []
+            let matched: [Int]
             if rankBest {
                 // Score every match, then present best-first; ties keep the
                 // original (MRU/catalog) order via the index tie-break.
@@ -6544,11 +6542,7 @@ final class SwitcherController: SwitcherViewDelegate {
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.idx < $1.idx }
                 matched = scored.map(\.idx)
             } else {
-                matched.reserveCapacity(srcRows.count)
-                for i in srcRows.indices
-                where FuzzyMatch.matchesFolded(foldedQuery: foldedQuery, foldedAppName: srcFolded[i].app, foldedWindowTitle: srcFolded[i].title) {
-                    matched.append(i)
-                }
+                matched = preparedQuery.matchingIndices(in: srcFolded)
             }
             // Tab expansion can produce far more rows than there were windows, so
             // the expanded path bounds the result to the slot count that existed
@@ -6581,12 +6575,10 @@ final class SwitcherController: SwitcherViewDelegate {
                 }
                 // `matches` cuts off in scan order, so any pre-scoring limit
                 // drops candidates by alphabet rather than by relevance. Ranking
-                // therefore scores every match and trims to 8 afterwards. A
-                // selective query already scanned the whole index at limit 8, so
-                // the ceiling is unchanged (~0.18 ms for 400 apps, measured);
-                // what this gives up is the early exit on 1–2 character queries.
+                // therefore scores every match and trims to 8 afterwards. Only
+                // unranked searches can stop after the first 8 matches.
                 var launchable = InstalledAppsIndex.shared.matches(
-                    query: searchQuery,
+                    query: preparedQuery,
                     excludingRunning: runningBundleIDs,
                     limit: rankBest ? Int.max : 8
                 )
@@ -6606,7 +6598,6 @@ final class SwitcherController: SwitcherViewDelegate {
             let tail = Self.searchTail(
                 closed: recentlyClosedRows(forSearchQuery: searchQuery, alreadyShown: Set(newRows.compactMap { $0.bundleIdentifier })),
                 handoff: handoffRow(),
-                foldedQuery: foldedQuery,
                 preparedQuery: preparedQuery,
                 rankBest: rankBest
             )

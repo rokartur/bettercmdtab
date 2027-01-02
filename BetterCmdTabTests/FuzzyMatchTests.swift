@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import BetterCmdTab
 
@@ -38,6 +39,45 @@ struct FuzzyMatchTests {
         #expect(!FuzzyMatch.matches(query: "xyz", appName: "Safari", windowTitle: "Terminal"))
         // Out-of-order characters are not a subsequence.
         #expect(!FuzzyMatch.matches(query: "bha", appName: "Safari", windowTitle: ""))
+    }
+
+    @Test("a prepared query matches either field independently and keeps the input order")
+    func preparedQueryAcrossRows() {
+        let query = FuzzyMatch.prepareQuery(FuzzyMatch.fold("T\te\u{2003}a\r\nm"))
+        let rows = [("telegram", ""), ("te", "am"), ("", "t\r\neam"), ("tame", ""), ("teams", "")]
+        #expect(query.matchingIndices(in: rows) == [0, 2, 4])
+    }
+
+    @Test("whitespace matches every row and counts as launcher input")
+    func preparedWhitespace() {
+        let query = FuzzyMatch.prepareQuery("\t \r\n\u{2003}")
+        #expect(query.hasInput)
+        #expect(!FuzzyMatch.prepareQuery("").hasInput)
+        #expect(query.matchingIndices(in: [("safari", ""), ("", "notes")]) == [0, 1])
+    }
+
+    @Test("prepared matching respects whole characters in native and bridged fields")
+    func preparedQueryCharacters() {
+        let cases = [
+            ("\t \r\n\u{2003}", "", true),
+            ("aa", "a", false),
+            ("a", "a\u{301}", false),
+            ("á", "a\u{301}", true),
+            ("a", "a\u{200d}", false),
+            ("a", "\u{600}a", false),
+            ("a", "a\u{301}a", true),
+            ("👩", "👩‍💻", false),
+            ("👩‍💻", "work 👩‍💻", true),
+            ("🇵 🇱", "🇵🇱", true),
+        ]
+        for (query, field, expected) in cases {
+            let prepared = FuzzyMatch.prepareQuery(query)
+            let utf16 = Array(field.utf16)
+            let bridged = NSString(characters: utf16, length: utf16.count) as String
+            for title in [field, bridged] {
+                #expect(prepared.matches(folded: title) == expected)
+            }
+        }
     }
 
     // MARK: - Ranking (scoreFolded)
