@@ -80,6 +80,7 @@ final class WindowThumbnailCache {
     private var liveFailureAt: [CGWindowID: Date] = [:]
     private let liveFailureBackoff: TimeInterval = 2.0
     private var didRequestPermission = false
+    private var warmCaptureTask: Task<Void, Never>?
     private let memoryPressure: DispatchSourceMemoryPressure
 
     /// How long a captured frame is reused before a reveal triggers a silent
@@ -127,6 +128,21 @@ final class WindowThumbnailCache {
     /// on the CPU (about 2 ms of CPU per window on an M1 Max).
     func requestLiveFrame(wid: CGWindowID, pixelHeight: CGFloat) {
         beginRequest(wid: wid, pixelHeight: pixelHeight, maxAge: 0, isLive: true)
+    }
+
+    /// Warm the cache for a newly focused window after a short settle delay so
+    /// Stage Manager and Space transitions finish before capturing. Debounced so
+    /// rapid focus changes only capture the window the user lands on.
+    func scheduleWarmCapture(wid: CGWindowID, pixelHeight: CGFloat) {
+        warmCaptureTask?.cancel()
+        warmCaptureTask = nil
+        guard wid != 0, pixelHeight > 0, CGPreflightScreenCaptureAccess() else { return }
+        warmCaptureTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.warmCaptureTask = nil
+            self.request(wid: wid, pixelHeight: pixelHeight)
+        }
     }
 
     @discardableResult
@@ -221,6 +237,8 @@ final class WindowThumbnailCache {
     /// dismiss — frames are kept warm across reveals so reopening the switcher
     /// shows them instantly instead of flashing app icons first.
     func clear() {
+        warmCaptureTask?.cancel()
+        warmCaptureTask = nil
         for capture in captureTasks.values { capture.task.cancel() }
         captureTasks.removeAll()
         cache.removeAll()
@@ -300,7 +318,8 @@ final class WindowThumbnailCache {
         // Without the grant the WindowServer can hand back a blank frame instead of nil.
         guard CGPreflightScreenCaptureAccess(),
               let nominal = PrivateAPI.captureWindowImage(wid, nominalResolution: true),
-              nominal.width > 1, nominal.height > 1 else { return nil }
+              nominal.width > 1, nominal.height > 1,
+              !isStageStripTile(wid, captured: nominal) else { return nil }
         // A point-size capture has a quarter of the Retina pixels, so the downscale
         // to the tile costs about 2 ms of CPU instead of 5 with no visible difference.
         // Only a window shorter than the tile needs the backing-resolution capture.
@@ -327,6 +346,21 @@ final class WindowThumbnailCache {
         ctx.interpolationQuality = .medium
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
         return ctx.makeImage() ?? cg
+    }
+
+    /// Stage Manager captures an off-stage window as its small strip tile on an otherwise
+    /// transparent full-size frame. Only WindowServer's bounds tell: they are the tile's.
+    nonisolated private static func isStageStripTile(_ wid: CGWindowID, captured: CGImage) -> Bool {
+        guard WindowEnumerator.isStageManagerEnabled,
+              let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]])?.first,
+              let value = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: value) else { return false }
+        return isStageStripTile(bounds: bounds.size, captured: CGSize(width: captured.width, height: captured.height))
+    }
+
+    nonisolated static func isStageStripTile(bounds: CGSize, captured: CGSize) -> Bool {
+        // A point of slack for windows with fractional sizes.
+        bounds.width < captured.width - 1 || bounds.height < captured.height - 1
     }
 }
 

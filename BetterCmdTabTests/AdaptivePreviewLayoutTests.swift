@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Testing
 @testable import BetterCmdTab
@@ -69,5 +70,25 @@ struct AdaptivePreviewLayoutTests {
         #expect(m.previewLabelArea - m.previewSelectionInset == 25)
         let hidden = SwitcherMetrics.forScale(1.5, layoutMode: .windowPreview, showWindowTitles: false)
         #expect(hidden.previewLabelArea == 0)
+    }
+}
+
+@Suite("Window thumbnail cache")
+struct WindowThumbnailCacheTests {
+    // Sizes measured on macOS 26.5: an off-stage window against the same window on stage.
+    @Test func onlyAStageStripTileIsRejected() {
+        let captured = CGSize(width: 700, height: 482)
+        #expect(WindowThumbnailCache.isStageStripTile(bounds: CGSize(width: 85, height: 111), captured: captured))
+        #expect(!WindowThumbnailCache.isStageStripTile(bounds: captured, captured: captured))
+        #expect(!WindowThumbnailCache.isStageStripTile(bounds: CGSize(width: 699.5, height: 481.5), captured: captured))
+    }
+
+    @Test func lruRetainsCachedFrameUntilReplaced() {
+        var lru = ThumbnailLRU(countLimit: 4, costLimit: 1024 * 1024)
+        let image = NSImage(size: NSSize(width: 64, height: 64))
+        let wid: CGWindowID = 4242
+        lru.set(image, cost: 64 * 64 * 4, capturedAt: Date(), for: wid)
+        #expect(lru.image(for: wid) === image)
+        #expect(lru.count == 1)
     }
 }
