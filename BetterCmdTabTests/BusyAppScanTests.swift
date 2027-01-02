@@ -43,7 +43,9 @@ struct BusyAppScanTests {
     @Test func anAnsweredScanCancelsThePendingOneAndRearms() {
         var schedule = BusyRescanSchedule()
         _ = schedule.next(7)
+        #expect(schedule.pids == [7])
         schedule.reset(7)
+        #expect(schedule.pids.isEmpty)
         let isDue = schedule.fire(7)
         let rearmed = schedule.next(7)
         #expect(!isDue)

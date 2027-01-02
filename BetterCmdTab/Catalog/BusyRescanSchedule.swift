@@ -7,6 +7,8 @@ struct BusyRescanSchedule {
 
     private var states: [pid_t: (attempts: Int, isPending: Bool)] = [:]
 
+    var pids: Set<pid_t> { Set(states.keys) }
+
     /// Delay before the next scan. Nil while one is already pending, or once the
     /// app has used up `delays` without a scan it answered.
     mutating func next(_ pid: pid_t) -> TimeInterval? {

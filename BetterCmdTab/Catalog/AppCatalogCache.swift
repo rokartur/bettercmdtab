@@ -414,7 +414,7 @@ final class AppCatalogCache {
                     self.entries.removeValue(forKey: pid)
                 }
                 // A newer bump already noted its own result for the pids it wrote.
-                for pid in Set(fresh.keys).union(busyPids) where (self.pidWriteGeneration[pid] ?? 0) <= gen {
+                for pid in self.busyRescans.pids.union(busyPids) where (self.pidWriteGeneration[pid] ?? 0) <= gen {
                     self.noteScan(pid: pid, isBusy: busyPids.contains(pid))
                 }
                 self.hasCompletedFullScan = true
