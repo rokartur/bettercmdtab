@@ -167,17 +167,27 @@ enum BrowserTabs {
 
     /// Frames one window's tabs as `title FS url`, US-separated. Called outside the `tell`, because
     /// inside it every `count`/`item` is an Apple Event (41 Safari tabs: 0.95 s against 0.28 s).
-    private static let framedTabsHandler = """
+    /// Keep the lists on a local script so AppleScript indexes and appends by reference,
+    /// then join once instead of copying the growing output for each tab.
+    static let framedTabsHandler = """
     on framedTabs(tabTitles, tabURLs)
         set tc to count of tabTitles
         set hasURLs to (count of tabURLs) is tc
-        set out to ""
+        set fieldSeparator to character id 28
+        script tabData
+            property titles : tabTitles
+            property urls : tabURLs
+            property rows : {}
+        end script
+        set tabURL to ""
         repeat with j from 1 to tc
-            set tabURL to ""
-            if hasURLs then set tabURL to (item j of tabURLs) as text
-            set out to out & ((item j of tabTitles) as text) & (ASCII character 28) & tabURL
-            if j < tc then set out to out & (ASCII character 31)
+            if hasURLs then set tabURL to (item j of tabData's urls) as text
+            set end of tabData's rows to ((item j of tabData's titles) as text) & fieldSeparator & tabURL
         end repeat
+        set oldDelimiters to AppleScript's text item delimiters
+        set AppleScript's text item delimiters to character id 31
+        set out to tabData's rows as text
+        set AppleScript's text item delimiters to oldDelimiters
         return out
     end framedTabs
     """
@@ -369,16 +379,33 @@ enum BrowserTabs {
         return stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Split osascript's list output into items. AppleScript's default text
-    /// representation of a list separates items with ", " — split there.
-    /// Returns the raw items in declaration order.
-    private static func parseTabs(_ raw: String) -> [BrowserTabInfo] {
-        guard !raw.isEmpty else { return [] }
-        return raw.components(separatedBy: "\u{1F}").compactMap { record in
-            let parts = record.components(separatedBy: "\u{1C}")
-            guard parts.count == 2 else { return nil }
-            return BrowserTabInfo(title: parts[0], url: parts[1])
+    /// Splitting a String on ASCII controls always leaves valid UTF-8.
+    /// A leading U+FEFF belongs to the field, so keep it as text.
+    private static func decodeField(_ bytes: some Collection<UInt8>) -> String {
+        .init(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Read US-separated records without copying the tab list or the records.
+    private static func parseTabs(_ bytes: some Collection<UInt8>) -> [BrowserTabInfo] {
+        var tabs: [BrowserTabInfo] = []
+        var remaining = bytes[...]
+        while !remaining.isEmpty {
+            let end = remaining.firstIndex(of: 0x1F) ?? remaining.endIndex
+            let record = remaining[..<end]
+            remaining = remaining[end...].dropFirst()
+
+            // Exactly one FS is required, even when either field is empty.
+            guard let separator = record.firstIndex(of: 0x1C) else { continue }
+            let url = record[separator...].dropFirst()
+            guard !url.contains(0x1C) else { continue }
+            tabs.append(.init(title: decodeField(record[..<separator]), url: decodeField(url)))
         }
+        return tabs
+    }
+
+    private static func parseTabs(_ raw: String) -> [BrowserTabInfo] {
+        var raw = raw
+        return raw.withUTF8(parseTabs)
     }
 
     /// Force the macOS TCC prompt for Apple Events to the target app. Returns
@@ -675,22 +702,23 @@ enum BrowserTabs {
 
     static func parseAllWindowTabs(_ raw: String) -> [BrowserWindowTabs] {
         guard raw != "NOWINDOWS", !raw.isEmpty else { return [] }
-        var out: [BrowserWindowTabs] = []
-        for block in raw.components(separatedBy: "\u{1D}") {
-            let parts = block.components(separatedBy: "\u{1E}")
-            guard parts.count >= 3, let oneBased = Int(parts[1]) else { continue }
-            let tabs = parseTabs(parts[2])
-            let activeIndex = tabs.isEmpty ? 0 : min(max(0, oneBased - 1), tabs.count - 1)
-            var bounds: CGRect?
-            if parts.count >= 4 {
-                let n = parts[3].split(separator: " ").compactMap { Double($0) }
-                if n.count == 4, n[2] > n[0], n[3] > n[1] {
-                    bounds = CGRect(x: n[0], y: n[1], width: n[2] - n[0], height: n[3] - n[1])
+        var raw = raw
+        return raw.withUTF8 { bytes in
+            bytes.split(separator: 0x1D).compactMap { block in
+                let parts = block.split(separator: 0x1E, maxSplits: 4, omittingEmptySubsequences: false)
+                guard parts.count >= 3, let oneBased = Int(decodeField(parts[1])) else { return nil }
+                let tabs = parseTabs(parts[2])
+                let activeIndex = tabs.isEmpty ? 0 : min(max(1, oneBased), tabs.count) - 1
+                var bounds: CGRect?
+                if parts.count >= 4 {
+                    let n = decodeField(parts[3]).split(separator: " ").compactMap { Double($0) }
+                    if n.count == 4, n[2] > n[0], n[3] > n[1] {
+                        bounds = CGRect(x: n[0], y: n[1], width: n[2] - n[0], height: n[3] - n[1])
+                    }
                 }
+                return .init(title: decodeField(parts[0]), activeIndex: activeIndex, tabs: tabs, bounds: bounds)
             }
-            out.append(.init(title: parts[0], activeIndex: activeIndex, tabs: tabs, bounds: bounds))
         }
-        return out
     }
 
     @MainActor

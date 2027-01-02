@@ -54,6 +54,19 @@ struct SwitcherSearchRowsTests {
         #expect(fitted == [0, 1, 2])
     }
 
+    @Test func handoffSearchMatchesAppOrDeviceAndFollowsClosedRows() {
+        func tail(_ query: String, closed: [SwitcherRow] = []) -> [SwitcherRow.Identity] {
+            SwitcherController.searchTail(
+                closed: closed, handoff: handoffRow,
+                preparedQuery: FuzzyMatch.prepareQuery(FuzzyMatch.fold(query)), rankBest: false
+            ).map(\.identity)
+        }
+
+        #expect(tail("s fri") == [handoff])
+        #expect(tail("i phn", closed: [closedRow("iPhone backups")]) == [closed("iPhone backups"), handoff])
+        #expect(tail("sphn").isEmpty)
+    }
+
     @Test func noHandoffLeavesRowsAndIndex() {
         let placed = SwitcherController.placingHandoff(nil, in: [closedRow("a"), closedRow("b")], index: 1, placement: .first)
         #expect(placed.rows.map(\.identity) == [closed("a"), closed("b")])
@@ -91,6 +104,19 @@ struct SwitcherSearchRowsTests {
             base: [closedRow("base")], recentlyClosed: [closedRow("closed")], handoff: handoffRow, placement: .last
         )
         #expect(combined.map(\.identity) == [closed("base"), closed("closed"), handoff])
+    }
+
+    @MainActor
+    @Test("Shortcut hints keep labels aligned with Handoff and recently closed rows", arguments: [false, true])
+    func shortcutLabels(enabled: Bool) {
+        var override = ShortcutOverride()
+        override.letterHintsEnabled = enabled
+        let effective = Preferences.shared.effectiveSettings(for: override)
+        let rows = SwitcherController.combinedRows(
+            base: [closedRow("Arc")], recentlyClosed: [closedRow("Notes")], handoff: handoffRow, placement: .first
+        )
+        let labels = RowLabels.labels(for: rows, enabled: effective.letterHintsEnabled)
+        #expect(labels == (enabled ? ["", "a", "n"] : ["", "", ""]))
     }
 
     @Test func combinedRowsForwardThePlacement() {
