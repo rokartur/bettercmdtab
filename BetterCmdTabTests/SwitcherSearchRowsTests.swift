@@ -93,6 +93,19 @@ struct SwitcherSearchRowsTests {
         #expect(combined.map(\.identity) == [closed("base"), closed("closed"), handoff])
     }
 
+    @MainActor
+    @Test("Shortcut hints keep labels aligned with Handoff and recently closed rows", arguments: [false, true])
+    func shortcutLabels(enabled: Bool) {
+        var override = ShortcutOverride()
+        override.letterHintsEnabled = enabled
+        let effective = Preferences.shared.effectiveSettings(for: override)
+        let rows = SwitcherController.combinedRows(
+            base: [closedRow("Arc")], recentlyClosed: [closedRow("Notes")], handoff: handoffRow, placement: .first
+        )
+        let labels = RowLabels.labels(for: rows, enabled: effective.letterHintsEnabled)
+        #expect(labels == (enabled ? ["", "a", "n"] : ["", "", ""]))
+    }
+
     @Test func combinedRowsForwardThePlacement() {
         let first = SwitcherController.combinedRows(
             base: [closedRow("base")], recentlyClosed: [closedRow("closed")], handoff: handoffRow, placement: .first

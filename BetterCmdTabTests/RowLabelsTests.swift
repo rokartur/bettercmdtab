@@ -1,8 +1,25 @@
+import AppKit
 import Testing
 @testable import BetterCmdTab
 
 @Suite("RowLabels")
 struct RowLabelsTests {
+
+    @Test("disabled hints skip running app metadata lookups")
+    func disabledSkipsAppLookups() {
+        final class App: NSRunningApplication, @unchecked Sendable {
+            override var localizedName: String? {
+                Issue.record("Read the app name with hints disabled")
+                return nil
+            }
+            override var bundleIdentifier: String? {
+                Issue.record("Read the bundle identifier with hints disabled")
+                return nil
+            }
+        }
+        let row = SwitcherRow(app: App(), window: nil, windowTitle: "Docs", isMinimized: false)
+        #expect(RowLabels.labels(for: [row], enabled: false) == [""])
+    }
 
     @Test("home-row pool gives each window its own single letter in panel order")
     func homeRowSingleLetters() {

@@ -231,7 +231,7 @@ final class SwitcherController: SwitcherViewDelegate {
     /// Rebuilt lazily after `baseRows` or the letter settings change.
     private var baseLabels: [String] {
         if let baseLabelsCache { return baseLabelsCache }
-        let labels = RowLabels.labels(for: baseRows)
+        let labels = RowLabels.labels(for: baseRows, enabled: effective.letterHintsEnabled)
         baseLabelsCache = labels
         return labels
     }
@@ -2198,8 +2198,10 @@ final class SwitcherController: SwitcherViewDelegate {
                     RowLabels.setHomeRowLetters([])
                 } else {
                     dockPreviews?.dismiss()
-                    RowLabels.setOffHandLetters(sessionOffHandLetters())
-                    RowLabels.setHomeRowLetters(Preferences.shared.homeRowLetterHints ? KeyboardLayout.lettersByReach() : [])
+                    if effective.letterHintsEnabled {
+                        RowLabels.setOffHandLetters(sessionOffHandLetters())
+                        RowLabels.setHomeRowLetters(Preferences.shared.homeRowLetterHints ? KeyboardLayout.lettersByReach() : [])
+                    }
                     if !handingOffWindowPick { Activator.beginActivation() }
                     secureInputMonitor.start()
                     cache.retryFailedAXObservers()
@@ -6406,7 +6408,7 @@ final class SwitcherController: SwitcherViewDelegate {
         guard placed.rows.count != rows.count else { return }
         rows = placed.rows
         index = placed.index
-        labels = RowLabels.labels(for: rows)
+        labels = RowLabels.labels(for: rows, enabled: effective.letterHintsEnabled)
     }
 
     /// `rows` with `handoff` placed per `placement`, and `index` moved so it still
@@ -6627,7 +6629,9 @@ final class SwitcherController: SwitcherViewDelegate {
                 placement: Preferences.shared.handoffPlacement
             )
             // Reuse `baseLabels` when nothing was added to keep labels stable.
-            let combinedLabels = combined.count == baseRows.count ? baseLabels : RowLabels.labels(for: combined)
+            let combinedLabels = combined.count == baseRows.count
+                ? baseLabels
+                : RowLabels.labels(for: combined, enabled: effective.letterHintsEnabled)
 
             if !letterBuffer.isEmpty {
                 let prefix = letterBuffer
