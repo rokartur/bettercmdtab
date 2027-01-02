@@ -107,18 +107,8 @@ enum CatalogFilter {
     static func filteredRows(_ rows: [SwitcherRow], _ cfg: Config) -> [SwitcherRow] {
         var rows = rows
         if let pid = cfg.excludedPid { rows.removeAll { $0.pid == pid } }
-        // Resolve Space membership once and share it across both Space-based
-        // filters so a reveal never queries the same window's Space twice. A
-        // narrowing Space scope needs every window's Space; the phantom filter
-        // only cares about off-screen windows, so under the all-Spaces scope we
-        // resolve just those (see resolveSpaces).
-        //
-        // Gate the whole thing behind a pure, IPC-free precheck: a phantom can
-        // only be dropped when some app has two or more window-bearing rows (the
-        // never-shown helper always coexists with the app's real window — see
-        // phantomWindowOffsets). When that's impossible and the scope is all
-        // Spaces, skip resolveSpaces entirely so a default-config reveal pays
-        // zero WindowServer round-trips on the ⌘Tab hot path.
+        // Share one resolution between both filters. On All Spaces only the
+        // phantom filter needs it, so skip WindowServer when no row can be dropped.
         let spaces = needsSpaceResolution(rows, cfg)
             ? resolveSpacesMemoized(rows, scope: cfg.spaceScope)
             : .unavailable
@@ -211,23 +201,32 @@ enum CatalogFilter {
         return result
     }
 
-    /// Whether this reveal needs any WindowServer Space resolution. A narrowing
-    /// Space scope always does; otherwise it's needed only when a
-    /// phantom could exist — i.e. some app has two or more window-bearing rows,
-    /// since `phantomWindowOffsets` can never drop an app's lone window. Pure and
-    /// IPC-free, so the common "nothing to drop" reveal skips `resolveSpaces`.
+    /// Narrowed scopes need membership for every window. On All Spaces, check
+    /// the local guards from `phantomWindowOffsets` before querying WindowServer.
     static func needsSpaceResolution(_ rows: [SwitcherRow], _ cfg: Config) -> Bool {
-        cfg.spaceScope != .allSpaces || hasMultiWindowApp(pids: rows.map { $0.cgWindowID != 0 ? $0.pid : nil })
-    }
+        guard cfg.spaceScope == .allSpaces else { return true }
+        guard rows.count > 1 else { return false }
 
-    /// Pure core of `needsSpaceResolution`: true when any pid appears on two or
-    /// more window-bearing rows. `nil` entries (windowless / launchable / recent
-    /// rows) are ignored. Split out so the gate can be unit-tested without
-    /// constructing `SwitcherRow`s.
-    static func hasMultiWindowApp(pids: [pid_t?]) -> Bool {
-        var seen = Set<pid_t>()
-        for case let pid? in pids where !seen.insert(pid).inserted { return true }
-        return false
+        var candidateByPid: [pid_t: CGWindowID] = [:]
+        var hasOtherWindows = false
+        for row in rows where row.cgWindowID != 0 {
+            guard !row.isMinimized, !row.isTabSibling,
+                  isPhantomTitle(row.windowTitle, bundleID: row.bundleIdentifier) else {
+                hasOtherWindows = true
+                continue
+            }
+            // Two candidates can be each other's sibling. Browser tabs sharing a window ID cannot.
+            if let pid = row.pid, let other = candidateByPid.updateValue(row.cgWindowID, forKey: pid), other != row.cgWindowID {
+                return true
+            }
+        }
+        guard !candidateByPid.isEmpty, hasOtherWindows else { return false }
+
+        // A titled, minimized or expanded-tab window can also occupy a Space.
+        return rows.contains { row in
+            guard row.cgWindowID != 0, let pid = row.pid, let candidate = candidateByPid[pid] else { return false }
+            return row.cgWindowID != candidate
+        }
     }
 
     /// Collapse a window-level row list to one row per application (classic
@@ -516,8 +515,7 @@ enum CatalogFilter {
     ///   1. Only a window WindowServer *positively* reports as spaceless
     ///      (`confirmedSpaceless`, `count == 0`) is a candidate. A multi-Space /
     ///      sticky window or a failed Space query is not spaceless, so it's kept.
-    ///      On-screen windows are never queried, which also bounds the per-window
-    ///      `CGSCopySpacesForWindows` IPCs to off-screen rows.
+    ///      On All Spaces, only off-screen windows need a per-window Space query.
     ///   2. Minimized windows are never candidates — a minimized window is a real
     ///      user window (the Electron phantom is never minimized). Background
     ///      tabs surfaced as their own rows ("expand tabs as windows",
