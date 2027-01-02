@@ -28,7 +28,9 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     private let search = NSSearchField()
     private let scroll = NSScrollView()
     private let grid = NSView()
+    private let actions = OverviewActions()
     private var cards: [OverviewCard] = []
+    private var cardsByID: [CGWindowID: OverviewCard] = [:]
     private var selected = 0
     private var stripFocused = false
     private var timer: Timer?
@@ -53,6 +55,7 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     }
 
     func start() {
+        actions.onAction = { [weak self] action, card in self?.performAction(action, on: card) }
         panel.makeFirstResponder(search)
         inventory = currentInventory()
         // Observe the existing AX cache only while visible. Don't enumerate
@@ -63,6 +66,7 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     }
 
     func stop() {
+        actions.stop()
         timer?.invalidate()
         timer = nil
     }
@@ -110,35 +114,60 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     func update(preserve: Bool = true) {
         let old = preserve ? target?.cgWindowID : nil
         let spaces = panel.layout.spaces
-        let ids = panel.windows.results(space: spaces[panel.selected].id, visible: Set(spaces.map(\.id)), query: search.stringValue) { id in
+        let query = search.stringValue
+        let ids = panel.windows.results(space: spaces[panel.selected].id, visible: Set(spaces.map(\.id)), query: query) { id in
             panel.rows[id].map { ($0.appName, $0.windowTitle) }
         }
-        selected = old.flatMap { ids.firstIndex(of: $0) } ?? min(selected, max(0, ids.count - 1))
-        cards.forEach { $0.removeFromSuperview() }
-        let width = scroll.contentSize.width
-        columns = max(1, Int(width / 290))
-        let cell = CGSize(width: width / CGFloat(columns), height: min(230, max(140, scroll.contentSize.height)))
-        let lines = (ids.count + columns - 1) / columns
-        grid.frame.size = CGSize(width: width, height: max(scroll.contentSize.height, CGFloat(lines) * cell.height))
-        cards = ids.enumerated().compactMap { index, id in
-            guard let row = panel.rows[id] else { return nil }
+        let rows = ids.compactMap { panel.rows[$0] }
+        selected = old.flatMap { id in rows.firstIndex { $0.cgWindowID == id } } ?? min(selected, max(0, rows.count - 1))
+        let viewport = scroll.contentSize
+        columns = max(1, Int(viewport.width / 290))
+        let cell = CGSize(width: viewport.width / CGFloat(columns), height: min(230, max(140, viewport.height)))
+        let lines = (rows.count + columns - 1) / columns
+        let size = CGSize(width: viewport.width, height: max(viewport.height, CGFloat(lines) * cell.height))
+        if grid.frame.size != size { grid.frame.size = size }
+
+        // A narrower search can be undone on the next keystroke. Reuse its cards
+        // only for windows that are still in this panel's inventory.
+        for id in cardsByID.keys where panel.rows[id] == nil { cardsByID[id] = nil }
+        let next = rows.enumerated().map { index, row in
+            let id = row.cgWindowID
             let frame = CGRect(x: CGFloat(index % columns) * cell.width,
-                               y: grid.frame.height - CGFloat(index / columns + 1) * cell.height, width: cell.width, height: cell.height)
-            let numbers = spaces.indices.filter { panel.windows.membership[id]?.contains(spaces[$0].id) == true }
-            let prefix = search.stringValue.isEmpty ? "" : numbers.map { String($0 + 1) }.joined(separator: ", ") + "  ·  "
-            let card = OverviewCard(frame: frame.insetBy(dx: 6, dy: 6), row: row, prefix: prefix, canTile: canTile(row))
-            card.onAction = { [weak self] action in
-                guard let self else { return }
-                stripFocused = false
-                selected = index
-                highlight()
-                performAction(action)
+                               y: size.height - CGFloat(index / columns + 1) * cell.height, width: cell.width, height: cell.height)
+            var prefix = ""
+            if !query.isEmpty {
+                let numbers = spaces.indices.filter { panel.windows.membership[id]?.contains(spaces[$0].id) == true }
+                prefix = numbers.map { String($0 + 1) }.joined(separator: ", ") + "  ·  "
             }
-            grid.addSubview(card)
+            let card = self.card(for: id)
+            card.configure(frame: frame.insetBy(dx: 6, dy: 6), row: row, prefix: prefix, canTile: canTile(row),
+                           image: panel.previews ? WindowThumbnailCache.shared.image(for: id) : nil)
             return card
         }
-        refreshImages()
+        if !cards.elementsEqual(next, by: ===) {
+            grid.subviews = next
+            for card in cards where card.superview == nil { card.didLeaveGrid() }
+            cards = next
+        }
         highlight()
+    }
+
+    private func card(for id: CGWindowID) -> OverviewCard {
+        if let card = cardsByID[id] { return card }
+        let card = OverviewCard(id: id, actions: actions)
+        cardsByID[id] = card
+        return card
+    }
+
+    private func performAction(_ action: OverviewAction, on card: OverviewCard) {
+        // A refresh can move or remove the card while AppKit is tracking a click.
+        guard card.superview === grid, card.window === panel, let row = panel.rows[card.id],
+              row.identity == card.identity, card.canTile == canTile(row),
+              let index = cards.firstIndex(where: { $0 === card }) else { return }
+        stripFocused = false
+        selected = index
+        highlight()
+        performAction(action)
     }
 
     func refreshImages() {
@@ -230,37 +259,96 @@ final class OverviewGrid: NSObject, NSSearchFieldDelegate {
     }
 }
 
-private enum OverviewAction: Int {
+enum OverviewAction: Int {
     case focus, close, minimize, quit, left, right, top, bottom
 }
 
-private final class OverviewCard: NSView {
+final class OverviewCard: NSView {
     let id: CGWindowID
     let preview = NSImageView()
-    private let actions = NSStackView()
-    var onAction: ((OverviewAction) -> Void)?
+    private(set) var identity: SwitcherRow.Identity?
+    private(set) var canTile = false
+    private let icon = NSImageView(frame: CGRect(x: 10, y: 8, width: 26, height: 26))
+    private let label = NSTextField(labelWithString: "")
+    private let actions: OverviewActions
+    private var bar: NSStackView?
 
-    init(frame: CGRect, row: SwitcherRow, prefix: String, canTile: Bool) {
-        id = row.cgWindowID
-        super.init(frame: frame)
+    init(id: CGWindowID, actions: OverviewActions) {
+        self.id = id
+        self.actions = actions
+        super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 12
         layer?.borderColor = NSColor.controlAccentColor.cgColor
         layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-        preview.frame = CGRect(x: 10, y: 42, width: frame.width - 20, height: frame.height - 52)
         preview.imageScaling = .scaleProportionallyUpOrDown
         addSubview(preview)
-        if row.isMinimized { preview.alphaValue = 0.5 }
-        let icon = NSImageView(frame: CGRect(x: 10, y: 8, width: 26, height: 26))
-        icon.image = row.icon
         addSubview(icon)
-        let label = NSTextField(labelWithString: prefix + row.appName + "  " + row.windowTitle)
-        label.frame = CGRect(x: 42, y: 11, width: frame.width - 54, height: 20)
         label.lineBreakMode = .byTruncatingTail
-        label.toolTip = label.stringValue
         addSubview(label)
-        actions.orientation = .horizontal
-        actions.spacing = 2
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
+
+    func configure(frame: CGRect, row: SwitcherRow, prefix: String, canTile: Bool, image: NSImage?) {
+        let resized = self.frame.size != frame.size
+        if self.frame != frame { self.frame = frame }
+        if resized {
+            preview.frame = CGRect(x: 10, y: 42, width: frame.width - 20, height: frame.height - 52)
+            label.frame = CGRect(x: 42, y: 11, width: frame.width - 54, height: 20)
+        }
+        let title = prefix + row.appName + "  " + row.windowTitle
+        if label.stringValue != title {
+            label.stringValue = title
+            label.toolTip = title
+        }
+        let appIcon = row.icon
+        if icon.image !== appIcon { icon.image = appIcon }
+        if preview.image !== image { preview.image = image }
+        let alpha: CGFloat = row.isMinimized ? 0.5 : 1
+        if preview.alphaValue != alpha { preview.alphaValue = alpha }
+        let identity = row.identity
+        if self.identity != identity || self.canTile != canTile {
+            self.identity = identity
+            self.canTile = canTile
+            bar?.removeFromSuperview()
+            bar = nil
+            if actions.hoveredCard === self { showActions() }
+        } else if resized, let bar {
+            position(bar)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) { actions.show(on: self) }
+    override func mouseExited(with event: NSEvent) { actions.hide(on: self) }
+    override func mouseDown(with event: NSEvent) { send(.focus, from: self) }
+
+    fileprivate func didLeaveGrid() {
+        actions.hide(on: self)
+        // Clearing the filter should not lay out every previously hovered bar.
+        bar?.removeFromSuperview()
+        if preview.image != nil { preview.image = nil }
+    }
+
+    fileprivate func hideActions() { bar?.isHidden = true }
+
+    private func position(_ bar: NSStackView) {
+        let width = min(bounds.width - 16, bar.fittingSize.width)
+        bar.frame = CGRect(x: (bounds.width - width) / 2, y: bounds.height - 36, width: width, height: 28)
+    }
+
+    // An accessibility client may hold a button after hover moves. Keep its
+    // target fixed for its lifetime, even when another card has identical actions.
+    fileprivate func showActions() {
+        if let bar {
+            if bar.superview == nil { addSubview(bar) }
+            bar.isHidden = false
+            return
+        }
+        let bar = NSStackView()
+        bar.orientation = .horizontal
+        bar.spacing = 2
         let buttons: [(OverviewAction, String, BetterShortcuts.Name)] = [
             (.close, "xmark", .panelClose), (.minimize, "minus", .panelMinimize), (.quit, "power", .panelQuit),
             (.left, "arrow.left", .windowTileLeft), (.right, "arrow.right", .windowTileRight),
@@ -268,26 +356,58 @@ private final class OverviewCard: NSView {
         ]
         for (action, symbol, name) in buttons where canTile || action.rawValue < OverviewAction.left.rawValue {
             guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: name.displayName) else { continue }
-            let button = NSButton(image: image, target: self, action: #selector(pressed(_:)))
+            // The image convenience initializer measures a normal-size button
+            // before the stack measures it again at the actual control size.
+            let button = NSButton(frame: .zero)
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleProportionallyDown
+            button.image = image
+            button.target = self
+            button.action = #selector(pressed(_:))
             button.toolTip = name.displayName
             button.tag = action.rawValue
             button.bezelStyle = .rounded
             button.controlSize = .small
-            actions.addArrangedSubview(button)
+            bar.addArrangedSubview(button)
         }
-        let barWidth = min(frame.width - 16, actions.fittingSize.width)
-        actions.frame = CGRect(x: (frame.width - barWidth) / 2, y: frame.height - 36, width: barWidth, height: 28)
-        actions.isHidden = true
-        addSubview(actions)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+        position(bar)
+        addSubview(bar)
+        self.bar = bar
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
-    override func mouseEntered(with event: NSEvent) { actions.isHidden = false }
-    override func mouseExited(with event: NSEvent) { actions.isHidden = true }
-    override func mouseDown(with event: NSEvent) { onAction?(.focus) }
-
     @objc private func pressed(_ sender: NSButton) {
-        if let action = OverviewAction(rawValue: sender.tag) { onAction?(action) }
+        guard actions.hoveredCard === self, let bar, bar.superview === self,
+              sender.isDescendant(of: bar), let action = OverviewAction(rawValue: sender.tag) else { return }
+        send(action, from: sender)
+    }
+
+    private func send(_ action: OverviewAction, from view: NSView) {
+        guard view.window?.isVisible == true, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty else { return }
+        actions.onAction?(action, self)
+    }
+}
+
+@MainActor
+final class OverviewActions {
+    private(set) weak var hoveredCard: OverviewCard?
+    var onAction: ((OverviewAction, OverviewCard) -> Void)?
+
+    func show(on card: OverviewCard) {
+        guard hoveredCard !== card, onAction != nil, card.superview != nil else { return }
+        hoveredCard?.hideActions()
+        hoveredCard = card
+        card.showActions()
+    }
+
+    func hide(on card: OverviewCard) {
+        guard hoveredCard === card else { return }
+        card.hideActions()
+        hoveredCard = nil
+    }
+
+    func stop() {
+        onAction = nil
+        hoveredCard?.hideActions()
+        hoveredCard = nil
     }
 }
