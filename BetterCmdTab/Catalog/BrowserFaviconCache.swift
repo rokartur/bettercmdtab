@@ -29,11 +29,46 @@ enum BrowserFaviconCache {
         let complete: Bool
     }
 
+    /// Share successful decodes only for identical bytes in one database read.
+    struct IconBatch {
+        private static let maxKeyBytes = 64 * 1024
+        private var byData: [Data: DecodedIcon] = [:]
+        private var remainingBytes = 1024 * 1024
+
+        mutating func icon(for data: Data, decode: () -> DecodedIcon?) -> DecodedIcon? {
+            // Skip hashing inputs larger than a full-size RGBA bitmap.
+            guard data.count <= Self.maxKeyBytes else { return decode() }
+            if let icon = byData[data] { return icon }
+            guard let icon = decode() else { return nil }
+            if byData.count < 128, data.count <= remainingBytes {
+                byData[data] = icon
+                remainingBytes -= data.count
+            }
+            return icon
+        }
+
+        mutating func icon(at url: URL) -> DecodedIcon? {
+            guard let file = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+            guard file.count <= Self.maxKeyBytes else { return BrowserFaviconCache.decode(file) }
+            // Safari can rewrite a mapped file in place. Keep only a small,
+            // independent snapshot as a dictionary key.
+            let data = file.withUnsafeBytes { Data($0) }
+            return icon(for: data) { BrowserFaviconCache.decode(data) }
+        }
+    }
+
+    /// NSCache can count a shared object only once across many keys.
+    /// Give each URL its own entry so the limits still apply per URL.
+    final class CachedImage {
+        let image: NSImage
+        init(_ image: NSImage) { self.image = image }
+    }
+
     private static let edge = 128
     private static let images = makeImageCache()
 
-    static func makeImageCache() -> NSCache<NSString, NSImage> {
-        let cache = NSCache<NSString, NSImage>()
+    static func makeImageCache() -> NSCache<NSString, CachedImage> {
+        let cache = NSCache<NSString, CachedImage>()
         // Bound URL and object overhead separately so small favicons can
         // share the same 8 MiB as 128 full-size RGBA bitmaps.
         cache.countLimit = 512
@@ -63,7 +98,7 @@ enum BrowserFaviconCache {
     }
 
     static func image(forKey key: String?) -> NSImage? {
-        key.flatMap { images.object(forKey: $0 as NSString) }
+        key.flatMap { images.object(forKey: $0 as NSString)?.image }
     }
 
     /// Runs on the caller's background queue. All SQLite reads and image
@@ -93,7 +128,7 @@ enum BrowserFaviconCache {
                 guard let normalized = normalizedURL(request.url),
                       let cacheKey = key(bundleID: bundleID, url: normalized) else { continue }
                 if let icon = loaded.images[normalized] {
-                    images.setObject(icon.image, forKey: cacheKey as NSString, cost: icon.cost)
+                    images.setObject(CachedImage(icon.image), forKey: cacheKey as NSString, cost: icon.cost)
                 } else if loaded.complete {
                     misses.setObject(1, forKey: cacheKey as NSString)
                 }
@@ -110,6 +145,7 @@ enum BrowserFaviconCache {
                   let statement else { return LoadResult(images: [:], complete: false) }
             defer { sqlite3_finalize(statement) }
             var result: [String: DecodedIcon] = [:]
+            var batch = IconBatch()
             var complete = true
             for url in normalized {
                 // Safari's favicon store strips trailing slashes from page
@@ -134,7 +170,7 @@ enum BrowserFaviconCache {
                 }
                 guard let uuid else { continue }
                 let digest = Insecure.MD5.hash(data: Data(uuid.utf8)).map { String(format: "%02X", $0) }.joined()
-                if let image = decode(iconsURL.appendingPathComponent(digest)) { result[url] = image }
+                result[url] = batch.icon(at: iconsURL.appendingPathComponent(digest))
             }
             return LoadResult(images: result, complete: complete)
         } ?? LoadResult(images: [:], complete: false)
@@ -190,6 +226,9 @@ enum BrowserFaviconCache {
                   let statement else { return LoadResult(images: [:], complete: false) }
             defer { sqlite3_finalize(statement) }
             var result: [String: DecodedIcon] = [:]
+            // SQLite may reuse a bitmap row ID after a browser write between
+            // page queries. Share a decode only when the selected bytes match.
+            var batch = IconBatch()
             var complete = true
             for url in urls {
                 sqlite3_reset(statement)
@@ -202,7 +241,7 @@ enum BrowserFaviconCache {
                 }
                 guard let bytes = sqlite3_column_blob(statement, 0) else { continue }
                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-                if let image = decode(data) { result[url] = image }
+                result[url] = batch.icon(for: data) { decode(data) }
             }
             return LoadResult(images: result, complete: complete)
         } ?? LoadResult(images: [:], complete: false)
@@ -243,11 +282,6 @@ enum BrowserFaviconCache {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
               let size = attributes[.size] as? NSNumber else { return false }
         return size.int64Value > 0
-    }
-
-    private static func decode(_ url: URL) -> DecodedIcon? {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        return decode(data)
     }
 
     private static func decode(_ data: Data) -> DecodedIcon? {
