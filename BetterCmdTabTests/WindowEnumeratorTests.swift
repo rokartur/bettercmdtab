@@ -31,6 +31,16 @@ struct WindowEnumeratorTests {
         #expect(!WindowEnumerator.isQuillProxy(title: "Meeting", bundleID: quill))
     }
 
+    @Test func onlyGrokBotsOverlayDialogIsExcluded() {
+        let grok = "com.anysphere.sand"
+        let dialog = kAXDialogSubrole as String
+        #expect(WindowEnumerator.isGrokBotOverlay(subrole: dialog, title: "Sand", bundleID: grok))
+        #expect(!WindowEnumerator.isGrokBotOverlay(subrole: dialog, title: "Sand", bundleID: "com.example.editor"))
+        #expect(!WindowEnumerator.isGrokBotOverlay(subrole: dialog, title: "Grok Bot", bundleID: grok))
+        #expect(!WindowEnumerator.isGrokBotOverlay(
+            subrole: kAXStandardWindowSubrole as String, title: "Sand", bundleID: grok))
+    }
+
     @Test("Document tabs preserve titles and fall back to file names only")
     func documentTabTitles() {
         let file = "file:///Users/example/My%20Design.af"

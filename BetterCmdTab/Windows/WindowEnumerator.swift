@@ -580,7 +580,11 @@ enum WindowEnumerator {
             if windowTitle.isEmpty, !isOwnProcess {
                 windowTitle = contentTitle(of: window, timeout: Self.confirmedTimeout)
             }
-            if isQuillProxy(title: windowTitle, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
+            let bundleID = { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier }
+            if isQuillProxy(title: windowTitle, bundleID: bundleID())
+                || isGrokBotOverlay(subrole: subrole, title: windowTitle, bundleID: bundleID()) {
+                // Count it as uncoverable, or an overlay AX does not list costs a token sweep per refresh.
+                seenByWid.remove(wid)
                 continue
             }
             // Minimized windows legitimately share (0, 0), so they never group.
@@ -715,6 +719,14 @@ enum WindowEnumerator {
     static func isQuillProxy(title: String, bundleID: @autoclosure () -> String?) -> Bool {
         guard title == "Networking Proxy Window" else { return false }
         return bundleID() == "com.quillmeetings.Quill-desktop"
+    }
+
+    // Grok Bot covers each display with a transparent "Sand" dialog that can sit
+    // on a Space, so `filterPhantomWindows` keeps it. Raising one brings the
+    // overlay in front of the user's windows.
+    static func isGrokBotOverlay(subrole: String, title: String, bundleID: @autoclosure () -> String?) -> Bool {
+        guard title == "Sand", subrole == kAXDialogSubrole as String else { return false }
+        return bundleID() == "com.anysphere.sand"
     }
 
     static func isNearTabFrame(_ frame: CGRect, _ front: CGRect) -> Bool {
