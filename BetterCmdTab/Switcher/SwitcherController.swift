@@ -231,7 +231,7 @@ final class SwitcherController: SwitcherViewDelegate {
     /// Rebuilt lazily after `baseRows` or the letter settings change.
     private var baseLabels: [String] {
         if let baseLabelsCache { return baseLabelsCache }
-        let labels = RowLabels.labels(for: baseRows)
+        let labels = RowLabels.labels(for: baseRows, enabled: effective.letterHintsEnabled)
         baseLabelsCache = labels
         return labels
     }
@@ -458,13 +458,45 @@ final class SwitcherController: SwitcherViewDelegate {
     /// let a rapid reopen spawn a duplicate osascript scan, and the older result
     /// could then overwrite the newer one. `browserTabsCacheStamp` throttles the
     /// background re-scan that keeps the cache fresh.
-    private struct CachedBrowserTabs {
+    struct CachedBrowserTabs {
         var tabs: [BrowserTabInfo]
         var activeIndex: Int
         var fetchedAt: TimeInterval
+        /// nil when every tab was requested. Track the slice separately from
+        /// the tab list, which must stay complete for activation and search.
+        var faviconRange: Range<Int>?
+
+        // An 8 MiB budget fits 128 full-size 128 px RGBA icons. Keep
+        // small windows warm in full even when only a few rows are shown.
+        private static let fullWindowFaviconLimit = 128
+
+        static func initialFaviconRange(count: Int, activeIndex: Int, limit: Int) -> Range<Int>? {
+            guard limit > 0, count > fullWindowFaviconLimit else { return nil }
+            return SwitcherRow.visibleTabRange(count: count, activeIndex: activeIndex, limit: limit)
+        }
+
+        /// Mark the slice before dispatch so repeated expansions share one load.
+        mutating func updateFaviconRange(limit: Int) -> ArraySlice<BrowserTabInfo>? {
+            guard let prior = faviconRange else { return nil }
+            let visible = SwitcherRow.visibleTabRange(count: tabs.count, activeIndex: activeIndex, limit: limit)
+            guard !visible.isEmpty, visible.clamped(to: prior) != visible else { return nil }
+            faviconRange = visible == tabs.indices ? nil : visible
+            return tabs[visible]
+        }
+
+        mutating func removeTab(at index: Int) {
+            tabs.remove(at: index)
+            activeIndex = min(activeIndex, max(0, tabs.count - 1))
+            fetchedAt = 0
+            // Only the prefix still has the same indices after a close.
+            faviconRange = faviconRange?.clamped(to: 0..<index)
+        }
     }
     private var browserTabsCache: [AXRef: CachedBrowserTabs] = [:]
     private var browserTabsFetchInFlight: Set<AXRef> = []
+    /// Newly visible tabs are missing icons, e.g. the browser had its database
+    /// locked. The next scan may load them without changing any row.
+    private var repaintFaviconsAfterScan = false
     /// Monotonic timestamp (systemUptime) of the last successful tab fetch per
     /// window. A window is re-scanned only when its entry is older than
     /// `browserTabsCacheTTL`, bounding osascript spawns across rapid re-opens.
@@ -1120,9 +1152,11 @@ final class SwitcherController: SwitcherViewDelegate {
             // No empty-list bail: with every app filtered out (e.g. a lone
             // windowless Finder under its when-no-windows exception, #112)
             // the panel still reveals into the #31 empty state.
-            // Anchor on the global sort: this path never resolves per-shortcut
-            // options, so `effective` is a stale snapshot here (#88).
-            startPrimed(delta: delta, sort: Preferences.shared.sortOrder)
+            // Gestures use the globals. A layout change since the last
+            // dismissal may already have warmed a different set of icons.
+            effective = .defaults
+            syncTypeToSearchEnabled()
+            startPrimed(delta: delta, sort: effective.sortOrder)
             primedByHeldChord = false
             switchSessionKind = .none
             phase = .primed
@@ -2164,13 +2198,16 @@ final class SwitcherController: SwitcherViewDelegate {
                     RowLabels.setHomeRowLetters([])
                 } else {
                     dockPreviews?.dismiss()
-                    RowLabels.setOffHandLetters(sessionOffHandLetters())
-                    RowLabels.setHomeRowLetters(Preferences.shared.homeRowLetterHints ? KeyboardLayout.lettersByReach() : [])
+                    if effective.letterHintsEnabled {
+                        RowLabels.setOffHandLetters(sessionOffHandLetters())
+                        RowLabels.setHomeRowLetters(Preferences.shared.homeRowLetterHints ? KeyboardLayout.lettersByReach() : [])
+                    }
                     if !handingOffWindowPick { Activator.beginActivation() }
                     secureInputMonitor.start()
                     cache.retryFailedAXObservers()
                 }
             }
+            cache.panelPrimed = newValue.isPrimed
             hotkey.setSwitching(newValue.isSwitching)
             // Mirror the *visible* edge separately: the tap gates the in-panel
             // action keys + letter-jump on this so a panel-less `.primed` never
@@ -4231,7 +4268,7 @@ final class SwitcherController: SwitcherViewDelegate {
     /// already resolved in `browserTabsCache`. Rows whose tabs aren't cached yet
     /// stay collapsed until the background scan lands. Already-expanded tab rows
     /// pass through untouched, so re-applying is idempotent. No-op (returns the
-    /// input) when the pref is off — pure, no AX.
+    /// input) when the pref is off. No AX calls.
     private func expandBrowserTabs(_ source: [SwitcherRow]) -> [SwitcherRow] {
         // Applications-only mode collapses to one row per app; re-expanding a
         // browser into per-tab rows would defeat it, so leave the rows untouched.
@@ -4244,9 +4281,41 @@ final class SwitcherController: SwitcherViewDelegate {
         return expandBrowserTabsCore(source, limit: Preferences.shared.browserTabRowLimit, keepingWhole: grouped)
     }
 
+    /// Focus, an optimistic close, or live settings can expose new tabs while
+    /// the scan is still fresh. Collects their icons for one read per expansion.
+    private func cachedBrowserTabs(
+        _ window: AXUIElement, bundleID: String?, limit: Int, newlyVisible: inout [BrowserFaviconCache.Request]
+    ) -> CachedBrowserTabs? {
+        let key = AXRef(element: window)
+        guard var cached = browserTabsCache[key] else { return nil }
+        guard let bundleID, let tabs = cached.updateFaviconRange(limit: limit) else { return cached }
+        browserTabsCache[key] = cached
+        newlyVisible += tabs.map { .init(bundleID: bundleID, url: $0.url) }
+        return cached
+    }
+
+    private func loadFavicons(_ requests: [BrowserFaviconCache.Request]) {
+        guard !requests.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            BrowserFaviconCache.load(requests)
+            // Repaint even if a concurrent scan cached these icons first: its
+            // rows compare equal, so that scan skips its own redraw.
+            let cached = requests.count(where: {
+                BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: $0.bundleID, url: $0.url)) != nil
+            })
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if cached < requests.count { self.repaintFaviconsAfterScan = true }
+                if cached > 0 { self.refreshDisplay() }
+            }
+        }
+    }
+
     /// MRU chooses from every eligible cached window before applying the browser's
     /// quota. Only the selected indices become full rows; no AX or Apple Events.
     private func expandBrowserTabsByRecency(_ source: [SwitcherRow], limit: Int, keepingWhole: Set<String>) -> [SwitcherRow] {
+        var newlyVisible: [BrowserFaviconCache.Request] = []
+        defer { loadFavicons(newlyVisible) }
         var windows: [BrowserTabSelection.Window] = []
         var offsets: [Int: Int] = [:]
         let focused = openFocusedWindow ?? prefetchedFocusedWindow
@@ -4257,7 +4326,7 @@ final class SwitcherController: SwitcherViewDelegate {
             guard row.browserTab == nil, let window = row.window, let pid = row.pid,
                   BrowserTabs.Family.from(bundleID: row.bundleIdentifier) != nil,
                   !keepingWhole.contains(row.bundleIdentifier ?? ""),
-                  let cached = browserTabsCache[AXRef(element: window)], !cached.tabs.isEmpty else { continue }
+                  let cached = cachedBrowserTabs(window, bundleID: row.bundleIdentifier, limit: 0, newlyVisible: &newlyVisible), !cached.tabs.isEmpty else { continue }
             let focusedIndex = focused.map { CFEqual($0, window) } == true
                 ? Self.activeBrowserTabIndex(tabs: cached.tabs, windowTitle: focusedTitle) : nil
             // Self-heal an observer miss using the chord's existing off-main AX
@@ -4289,12 +4358,14 @@ final class SwitcherController: SwitcherViewDelegate {
 
     /// Pref-free expansion: replace each collapsed browser-window row with one
     /// row per tab from `browserTabsCache`, minus `droppingMirroredTabs`. Shared by the always-on
-    /// `expandBrowserTabs` path and the transient search expansion. Pure (no AX);
+    /// `expandBrowserTabs` path and the transient search expansion. No AX calls,
     /// idempotent (already-expanded tab rows pass through untouched).
     /// `limit > 0` caps each window to its `SwitcherRow.visibleTabRange` slice
     /// (#144); the search path passes 0 so typing still finds every tab.
     /// `keepingWhole` lists browsers whose rule groups their windows (#253): their row stays the app's.
     private func expandBrowserTabsCore(_ source: [SwitcherRow], limit: Int = 0, keepingWhole: Set<String> = []) -> [SwitcherRow] {
+        var newlyVisible: [BrowserFaviconCache.Request] = []
+        defer { loadFavicons(newlyVisible) }
         var out: [SwitcherRow] = []
         out.reserveCapacity(source.count)
         for row in source {
@@ -4307,7 +4378,7 @@ final class SwitcherController: SwitcherViewDelegate {
                   let window = row.window,
                   BrowserTabs.Family.from(bundleID: row.bundleIdentifier) != nil,
                   !keepingWhole.contains(row.bundleIdentifier ?? ""),
-                  let cached = browserTabsCache[AXRef(element: window)],
+                  let cached = cachedBrowserTabs(window, bundleID: row.bundleIdentifier, limit: limit, newlyVisible: &newlyVisible),
                   !cached.tabs.isEmpty else { out.append(row); continue }
             out.append(contentsOf: row.browserTabRows(
                 tabs: cached.tabs,
@@ -4449,6 +4520,9 @@ final class SwitcherController: SwitcherViewDelegate {
             browserTabsCache = browserTabsCache.filter { liveKeys.contains($0.key) }
         }
         guard !byApp.isEmpty else { return }
+        // Search and MRU can select tabs outside the active tab's slice.
+        let prefs = Preferences.shared
+        let faviconLimit = wantExpansion || prefs.searchExpandsBrowserTabs || prefs.browserTabMRU ? 0 : prefs.browserTabRowLimit
         if force { lastForcedBrowserScanAt = now }
         for (_, entry) in byApp { for t in entry.wins { browserTabsFetchInFlight.insert(t.key) } }
         let apps = Array(byApp.values)
@@ -4475,9 +4549,13 @@ final class SwitcherController: SwitcherViewDelegate {
                 if result.failed { continue }
                 let perWindow = result.windows
                 if let bundleID = entry.app.bundleIdentifier {
-                    faviconRequests.append(contentsOf: perWindow.flatMap(\.tabs).map {
-                        .init(bundleID: bundleID, url: $0.url)
-                    })
+                    for window in perWindow {
+                        let range = CachedBrowserTabs.initialFaviconRange(
+                            count: window.tabs.count, activeIndex: window.activeIndex, limit: faviconLimit)
+                        for tab in window.tabs[range ?? window.tabs.indices] {
+                            faviconRequests.append(.init(bundleID: bundleID, url: tab.url))
+                        }
+                    }
                 }
                 let scriptBounds = perWindow.map(\.bounds)
                 var activeCounts: [String: Int] = [:]
@@ -4530,11 +4608,17 @@ final class SwitcherController: SwitcherViewDelegate {
                     self.browserTabsCache[k] = CachedBrowserTabs(
                         tabs: v.tabs,
                         activeIndex: v.active,
-                        fetchedAt: stamp
+                        fetchedAt: stamp,
+                        faviconRange: CachedBrowserTabs.initialFaviconRange(
+                            count: v.tabs.count, activeIndex: v.active, limit: faviconLimit)
                     )
                 }
                 self.syncFocusedBrowserTabIndex()
                 onDone?()
+                if self.repaintFaviconsAfterScan {
+                    self.repaintFaviconsAfterScan = false
+                    self.refreshDisplay()
+                }
             }
         }
     }
@@ -5363,7 +5447,7 @@ final class SwitcherController: SwitcherViewDelegate {
         // Native macOS window tabs: the sibling tab windows + titles were already
         // resolved during the scan, so the strip appears instantly with no fetch.
         // Committing a strip entry raises that tab's window (selecting the tab).
-        if row.tabWindows.count > 1 {
+        if row.hasNativeTabGroup {
             // The strip is ordered by the app's tab bar, so the tab being drilled
             // is wherever the user sees it — not index 0.
             applyDrill(
@@ -5529,14 +5613,13 @@ final class SwitcherController: SwitcherViewDelegate {
         return .tabs(titles: ordered.titles, faviconKeys: [], liveTabs: ordered.tabs, backend: .accessibility)
     }
 
-    /// Kick a background prefetch for the highlighted row after a short
-    /// settle so rapid Tab presses don't spam the AppleScript / AX scan. By
-    /// the time the user reaches for `\`, the result is usually already in
-    /// `tabPrefetchCache`.
+    /// Prefetch AX tabs once the selection settles. `enterTabDrill` uses
+    /// native window groups directly, before consulting the prefetch cache.
     private func schedulePrefetchForCurrentSelection() {
         tabPrefetchTimer?.invalidate()
         guard Preferences.shared.tabDrillEnabled,
               phase == .visible, rows.indices.contains(index),
+              !rows[index].hasNativeTabGroup,
               let window = rows[index].window,
               let app = rows[index].app else { return }
         // Skip our own process: the prefetch AX walk runs off-main and would
@@ -5779,9 +5862,7 @@ final class SwitcherController: SwitcherViewDelegate {
             // throttled background re-scan reconciles if the close didn't take.
             let key = AXRef(element: window)
             if var cached = browserTabsCache[key], cached.tabs.indices.contains(tabIndex) {
-                cached.tabs.remove(at: tabIndex)
-                cached.activeIndex = min(cached.activeIndex, max(0, cached.tabs.count - 1))
-                cached.fetchedAt = 0
+                cached.removeTab(at: tabIndex)
                 browserTabsCache[key] = cached
             }
             reExpandBrowserTabs(force: true)
@@ -6326,7 +6407,7 @@ final class SwitcherController: SwitcherViewDelegate {
         guard placed.rows.count != rows.count else { return }
         rows = placed.rows
         index = placed.index
-        labels = RowLabels.labels(for: rows)
+        labels = RowLabels.labels(for: rows, enabled: effective.letterHintsEnabled)
     }
 
     /// `rows` with `handoff` placed per `placement`, and `index` moved so it still
@@ -6363,14 +6444,13 @@ final class SwitcherController: SwitcherViewDelegate {
     nonisolated static func searchTail(
         closed: [SwitcherRow],
         handoff: SwitcherRow?,
-        foldedQuery: String,
         preparedQuery: FuzzyMatch.PreparedQuery,
         rankBest: Bool
     ) -> [SwitcherRow] {
         var tail = closed
         if let handoff,
-           FuzzyMatch.matchesFolded(foldedQuery: foldedQuery, foldedAppName: FuzzyMatch.fold(handoff.appName),
-                                    foldedWindowTitle: FuzzyMatch.fold(handoff.windowTitle)) {
+           preparedQuery.matches(folded: FuzzyMatch.fold(handoff.appName)) ||
+           preparedQuery.matches(folded: FuzzyMatch.fold(handoff.windowTitle)) {
             tail.append(handoff)
         }
         guard rankBest else { return tail }
@@ -6446,10 +6526,9 @@ final class SwitcherController: SwitcherViewDelegate {
             let foldedQuery = FuzzyMatch.fold(searchQuery)
             // Rank matches best-first (Rank search toggle) instead of catalog order.
             let rankBest = Preferences.shared.fuzzySearchRankBestMatchFirst
-            // Strip + arrayize the query once per refresh (it's identical for
-            // every row) so scoring a whole row set doesn't re-allocate per row.
+            // Strip + arrayize the query once for both filtering and ranking.
             let preparedQuery = FuzzyMatch.prepareQuery(foldedQuery)
-            var matched: [Int] = []
+            let matched: [Int]
             if rankBest {
                 // Score every match, then present best-first; ties keep the
                 // original (MRU/catalog) order via the index tie-break.
@@ -6463,11 +6542,7 @@ final class SwitcherController: SwitcherViewDelegate {
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.idx < $1.idx }
                 matched = scored.map(\.idx)
             } else {
-                matched.reserveCapacity(srcRows.count)
-                for i in srcRows.indices
-                where FuzzyMatch.matchesFolded(foldedQuery: foldedQuery, foldedAppName: srcFolded[i].app, foldedWindowTitle: srcFolded[i].title) {
-                    matched.append(i)
-                }
+                matched = preparedQuery.matchingIndices(in: srcFolded)
             }
             // Tab expansion can produce far more rows than there were windows, so
             // the expanded path bounds the result to the slot count that existed
@@ -6500,12 +6575,10 @@ final class SwitcherController: SwitcherViewDelegate {
                 }
                 // `matches` cuts off in scan order, so any pre-scoring limit
                 // drops candidates by alphabet rather than by relevance. Ranking
-                // therefore scores every match and trims to 8 afterwards. A
-                // selective query already scanned the whole index at limit 8, so
-                // the ceiling is unchanged (~0.18 ms for 400 apps, measured);
-                // what this gives up is the early exit on 1–2 character queries.
+                // therefore scores every match and trims to 8 afterwards. Only
+                // unranked searches can stop after the first 8 matches.
                 var launchable = InstalledAppsIndex.shared.matches(
-                    query: searchQuery,
+                    query: preparedQuery,
                     excludingRunning: runningBundleIDs,
                     limit: rankBest ? Int.max : 8
                 )
@@ -6525,7 +6598,6 @@ final class SwitcherController: SwitcherViewDelegate {
             let tail = Self.searchTail(
                 closed: recentlyClosedRows(forSearchQuery: searchQuery, alreadyShown: Set(newRows.compactMap { $0.bundleIdentifier })),
                 handoff: handoffRow(),
-                foldedQuery: foldedQuery,
                 preparedQuery: preparedQuery,
                 rankBest: rankBest
             )
@@ -6547,7 +6619,9 @@ final class SwitcherController: SwitcherViewDelegate {
                 placement: Preferences.shared.handoffPlacement
             )
             // Reuse `baseLabels` when nothing was added to keep labels stable.
-            let combinedLabels = combined.count == baseRows.count ? baseLabels : RowLabels.labels(for: combined)
+            let combinedLabels = combined.count == baseRows.count
+                ? baseLabels
+                : RowLabels.labels(for: combined, enabled: effective.letterHintsEnabled)
 
             if !letterBuffer.isEmpty {
                 let prefix = letterBuffer

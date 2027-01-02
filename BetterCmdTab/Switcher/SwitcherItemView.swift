@@ -253,7 +253,7 @@ final class SwitcherItemView: NSView, SwitcherItemViewProtocol {
                 titleLabel.stringValue = row.titleSlot(showAppNames: showAppNames)
             }
         }
-        imageView.image = isDialog ? SystemSettingsIcon.image : IconCache.icon(for: row)
+        imageView.image = isDialog ? SystemSettingsIcon.image : IconCache.icon(for: row, listIconSize: metrics.iconSize)
         // A Handoff app has no window here yet, so its icon is dimmed.
         imageView.alphaValue = row.handoff == nil ? 1 : 0.75
         applyHandoffAccessibility(row)
@@ -341,10 +341,11 @@ final class SwitcherItemView: NSView, SwitcherItemViewProtocol {
         appNameLabel.textColor = isSelected ? onFillLabel : .labelColor
         titleLabel.textColor = isSelected ? onFillLabel.withAlphaComponent(0.9) : .labelColor
         openLabel.textColor = isSelected ? onFillLabel.withAlphaComponent(0.9) : .secondaryLabelColor
-        // Same for every glyph over that plate; unselected rows keep their
-        // semantic color.
-        for (indicator, iv) in indicatorViews {
-            iv.contentTintColor = indicator.tint(onFill: isSelected ? onFillLabel : nil, accent: accent)
+        // Even assigning the same tint is costly across a large list.
+        // `configure` sets visibility first, so newly shown glyphs get tinted here too.
+        for (indicator, iv) in indicatorViews where !iv.isHidden {
+            let tint = indicator.tint(onFill: isSelected ? onFillLabel : nil, accent: accent)
+            if iv.contentTintColor != tint { iv.contentTintColor = tint }
         }
         renderLetter()
     }

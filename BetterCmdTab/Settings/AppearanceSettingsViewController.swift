@@ -831,7 +831,7 @@ final class AppearanceSettingsViewController: SettingsTabViewController {
         )
         previewView.configure(
             rows: previewRows,
-            labels: RowLabels.labels(for: previewRows),
+            labels: RowLabels.labels(for: previewRows, enabled: effective.letterHintsEnabled),
             selectedIndex: 0,
             metrics: metrics,
             effective: effective
