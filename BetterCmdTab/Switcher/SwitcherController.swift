@@ -494,6 +494,9 @@ final class SwitcherController: SwitcherViewDelegate {
     }
     private var browserTabsCache: [AXRef: CachedBrowserTabs] = [:]
     private var browserTabsFetchInFlight: Set<AXRef> = []
+    /// Newly visible tabs are missing icons, e.g. the browser had its database
+    /// locked. The next scan may load them without changing any row.
+    private var repaintFaviconsAfterScan = false
     /// Monotonic timestamp (systemUptime) of the last successful tab fetch per
     /// window. A window is re-scanned only when its entry is older than
     /// `browserTabsCacheTTL`, bounding osascript spawns across rapid re-opens.
@@ -4274,26 +4277,40 @@ final class SwitcherController: SwitcherViewDelegate {
     }
 
     /// Focus, an optimistic close, or live settings can expose new tabs while
-    /// the scan is still fresh. Load from the cached URLs without another script.
-    private func cachedBrowserTabs(_ window: AXUIElement, bundleID: String?, limit: Int) -> CachedBrowserTabs? {
+    /// the scan is still fresh. Collects their icons for one read per expansion.
+    private func cachedBrowserTabs(
+        _ window: AXUIElement, bundleID: String?, limit: Int, newlyVisible: inout [BrowserFaviconCache.Request]
+    ) -> CachedBrowserTabs? {
         let key = AXRef(element: window)
         guard var cached = browserTabsCache[key] else { return nil }
         guard let bundleID, let tabs = cached.updateFaviconRange(limit: limit) else { return cached }
         browserTabsCache[key] = cached
-        let stamp = cached.fetchedAt
+        newlyVisible += tabs.map { .init(bundleID: bundleID, url: $0.url) }
+        return cached
+    }
+
+    private func loadFavicons(_ requests: [BrowserFaviconCache.Request]) {
+        guard !requests.isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            BrowserFaviconCache.load(tabs.map { .init(bundleID: bundleID, url: $0.url) })
+            BrowserFaviconCache.load(requests)
+            // Repaint even if a concurrent scan cached these icons first: its
+            // rows compare equal, so that scan skips its own redraw.
+            let cached = requests.count(where: {
+                BrowserFaviconCache.image(forKey: BrowserFaviconCache.key(bundleID: $0.bundleID, url: $0.url)) != nil
+            })
             DispatchQueue.main.async {
-                guard let self, self.phase == .visible, self.browserTabsCache[key]?.fetchedAt == stamp else { return }
-                self.refreshDisplay()
+                guard let self else { return }
+                if cached < requests.count { self.repaintFaviconsAfterScan = true }
+                if cached > 0 { self.refreshDisplay() }
             }
         }
-        return cached
     }
 
     /// MRU chooses from every eligible cached window before applying the browser's
     /// quota. Only the selected indices become full rows; no AX or Apple Events.
     private func expandBrowserTabsByRecency(_ source: [SwitcherRow], limit: Int, keepingWhole: Set<String>) -> [SwitcherRow] {
+        var newlyVisible: [BrowserFaviconCache.Request] = []
+        defer { loadFavicons(newlyVisible) }
         var windows: [BrowserTabSelection.Window] = []
         var offsets: [Int: Int] = [:]
         let focused = openFocusedWindow ?? prefetchedFocusedWindow
@@ -4304,7 +4321,7 @@ final class SwitcherController: SwitcherViewDelegate {
             guard row.browserTab == nil, let window = row.window, let pid = row.pid,
                   BrowserTabs.Family.from(bundleID: row.bundleIdentifier) != nil,
                   !keepingWhole.contains(row.bundleIdentifier ?? ""),
-                  let cached = cachedBrowserTabs(window, bundleID: row.bundleIdentifier, limit: 0), !cached.tabs.isEmpty else { continue }
+                  let cached = cachedBrowserTabs(window, bundleID: row.bundleIdentifier, limit: 0, newlyVisible: &newlyVisible), !cached.tabs.isEmpty else { continue }
             let focusedIndex = focused.map { CFEqual($0, window) } == true
                 ? Self.activeBrowserTabIndex(tabs: cached.tabs, windowTitle: focusedTitle) : nil
             // Self-heal an observer miss using the chord's existing off-main AX
@@ -4342,6 +4359,8 @@ final class SwitcherController: SwitcherViewDelegate {
     /// (#144); the search path passes 0 so typing still finds every tab.
     /// `keepingWhole` lists browsers whose rule groups their windows (#253): their row stays the app's.
     private func expandBrowserTabsCore(_ source: [SwitcherRow], limit: Int = 0, keepingWhole: Set<String> = []) -> [SwitcherRow] {
+        var newlyVisible: [BrowserFaviconCache.Request] = []
+        defer { loadFavicons(newlyVisible) }
         var out: [SwitcherRow] = []
         out.reserveCapacity(source.count)
         for row in source {
@@ -4354,7 +4373,7 @@ final class SwitcherController: SwitcherViewDelegate {
                   let window = row.window,
                   BrowserTabs.Family.from(bundleID: row.bundleIdentifier) != nil,
                   !keepingWhole.contains(row.bundleIdentifier ?? ""),
-                  let cached = cachedBrowserTabs(window, bundleID: row.bundleIdentifier, limit: limit),
+                  let cached = cachedBrowserTabs(window, bundleID: row.bundleIdentifier, limit: limit, newlyVisible: &newlyVisible),
                   !cached.tabs.isEmpty else { out.append(row); continue }
             out.append(contentsOf: row.browserTabRows(
                 tabs: cached.tabs,
@@ -4591,6 +4610,10 @@ final class SwitcherController: SwitcherViewDelegate {
                 }
                 self.syncFocusedBrowserTabIndex()
                 onDone?()
+                if self.repaintFaviconsAfterScan {
+                    self.repaintFaviconsAfterScan = false
+                    self.refreshDisplay()
+                }
             }
         }
     }
