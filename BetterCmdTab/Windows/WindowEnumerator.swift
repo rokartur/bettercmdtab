@@ -583,6 +583,8 @@ enum WindowEnumerator {
             let bundleID = { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier }
             if isQuillProxy(title: windowTitle, bundleID: bundleID())
                 || isGrokBotOverlay(subrole: subrole, title: windowTitle, bundleID: bundleID()) {
+                // Count it as uncoverable, or an overlay AX does not list costs a token sweep per refresh.
+                seenByWid.remove(wid)
                 continue
             }
             // Minimized windows legitimately share (0, 0), so they never group.
