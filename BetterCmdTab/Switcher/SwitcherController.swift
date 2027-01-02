@@ -5447,7 +5447,7 @@ final class SwitcherController: SwitcherViewDelegate {
         // Native macOS window tabs: the sibling tab windows + titles were already
         // resolved during the scan, so the strip appears instantly with no fetch.
         // Committing a strip entry raises that tab's window (selecting the tab).
-        if row.tabWindows.count > 1 {
+        if row.hasNativeTabGroup {
             // The strip is ordered by the app's tab bar, so the tab being drilled
             // is wherever the user sees it — not index 0.
             applyDrill(
@@ -5613,14 +5613,13 @@ final class SwitcherController: SwitcherViewDelegate {
         return .tabs(titles: ordered.titles, faviconKeys: [], liveTabs: ordered.tabs, backend: .accessibility)
     }
 
-    /// Kick a background prefetch for the highlighted row after a short
-    /// settle so rapid Tab presses don't spam the AppleScript / AX scan. By
-    /// the time the user reaches for `\`, the result is usually already in
-    /// `tabPrefetchCache`.
+    /// Prefetch AX tabs once the selection settles. `enterTabDrill` uses
+    /// native window groups directly, before consulting the prefetch cache.
     private func schedulePrefetchForCurrentSelection() {
         tabPrefetchTimer?.invalidate()
         guard Preferences.shared.tabDrillEnabled,
               phase == .visible, rows.indices.contains(index),
+              !rows[index].hasNativeTabGroup,
               let window = rows[index].window,
               let app = rows[index].app else { return }
         // Skip our own process: the prefetch AX walk runs off-main and would
